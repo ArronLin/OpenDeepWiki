@@ -189,6 +189,13 @@ public sealed class RepositoryProcessingControlService : IRepositoryProcessingCo
                 "仓库正在处理中，请重试重新开始以先停止当前处理");
         }
 
+        if (await context.BranchGenerationTasks.AnyAsync(task => task.RepositoryId == repositoryId && !task.IsDeleted &&
+                task.Mode == BranchGenerationTaskMode.RetryFailedBatches &&
+                (task.Status == BranchGenerationTaskStatus.Pending || task.Status == BranchGenerationTaskStatus.Processing),
+                cancellationToken))
+            return new RepositoryProcessingControlResult(RepositoryProcessingControlOutcome.Conflict, repository.Status,
+                "仓库正在重试失败批次，请等待任务结束");
+
         var originalStatus = repository.Status;
 
         await _fullRegenerationCleaner.CleanAsync(context, repository, cancellationToken);

@@ -152,6 +152,7 @@ public class AdminRepositoryScanPlanDto
     public ScanPlanEvaluationDto? LatestEvaluation { get; set; }
     public OpenDeepWiki.Services.Repositories.DeepScanPlan? DeepPlan { get; set; }
     public DeepScanLanguageProgress[]? DeepProgress { get; set; }
+    public int FailedBatchCount { get; set; }
     public string Source { get; set; } = string.Empty;
     public string Mode { get; set; } = RepositoryScanDepthMode.Auto.ToString();
     public int DirectoryTreeDepth { get; set; }

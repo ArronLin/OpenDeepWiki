@@ -519,6 +519,7 @@ public static class DbInitializer
         await AddSqliteColumnIfMissingAsync(connection, ctx, "BranchLanguages", "DeepScanProgressJson", "TEXT");
         await AddSqliteColumnIfMissingAsync(connection, ctx, "RepositoryBranches", "DeepScanPlanJson", "TEXT");
         await AddSqliteColumnIfMissingAsync(connection, ctx, "BranchGenerationTasks", "RequestedStopStatus", "INTEGER");
+        await AddSqliteColumnIfMissingAsync(connection, ctx, "BranchGenerationTasks", "RetryPlanId", "TEXT");
         await AddSqliteColumnIfMissingAsync(connection, ctx, "ModelConfigs", "AiProviderId", "TEXT");
         await AddSqliteColumnIfMissingAsync(connection, ctx, "ChatApps", "AiProviderId", "TEXT");
         await AddSqliteColumnIfMissingAsync(connection, ctx, "AiModelConfigs", "ProviderType", "TEXT");
@@ -791,6 +792,7 @@ public static class DbInitializer
             ALTER TABLE ""BranchLanguages"" ADD COLUMN IF NOT EXISTS ""DeepScanProgressJson"" TEXT;
             ALTER TABLE ""RepositoryBranches"" ADD COLUMN IF NOT EXISTS ""DeepScanPlanJson"" TEXT;
             ALTER TABLE ""BranchGenerationTasks"" ADD COLUMN IF NOT EXISTS ""RequestedStopStatus"" INTEGER;
+            ALTER TABLE ""BranchGenerationTasks"" ADD COLUMN IF NOT EXISTS ""RetryPlanId"" TEXT;
             ALTER TABLE ""ModelConfigs"" ADD COLUMN IF NOT EXISTS ""AiProviderId"" TEXT;
             ALTER TABLE ""ChatApps"" ADD COLUMN IF NOT EXISTS ""AiProviderId"" TEXT;
             ALTER TABLE ""AiModelConfigs"" ADD COLUMN IF NOT EXISTS ""ProviderType"" TEXT;

@@ -459,6 +459,7 @@ export interface AdminBranchGenerationTask {
 }
 
 export interface AdminRepositoryScanPlan {
+  failedBatchCount?: number;
   latestEvaluation?: Pick<AdminBranchGenerationTask, "taskId" | "status" | "errorMessage"> | null;
   deepPlan?: {
     id: string; commit: string; source: string; model?: string; reason?: string; evaluatedAt: string;
@@ -553,6 +554,13 @@ export async function cancelBranchGenerationTask(taskId: string): Promise<AdminB
 
 export async function pauseBranchGenerationTask(taskId: string): Promise<AdminBranchGenerationTask> {
   return fetchWithAuth(buildApiUrl(`/api/v1/branch-generation-tasks/${encodeURIComponent(taskId)}/pause`), { method: "POST" });
+}
+
+export async function retryFailedRepositoryBatches(repositoryId: string, branchId: string): Promise<AdminBranchGenerationTask> {
+  return fetchWithAuth(
+    buildApiUrl(`/api/admin/repositories/${encodeURIComponent(repositoryId)}/branches/${encodeURIComponent(branchId)}/retry-failed-batches`),
+    { method: "POST" },
+  );
 }
 
 export async function getRepositoryScanPlan(id: string, branchId?: string): Promise<AdminRepositoryScanPlan> {

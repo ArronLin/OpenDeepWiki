@@ -16,7 +16,8 @@ public enum BranchGenerationTaskStatus
 public enum BranchGenerationTaskMode
 {
     Full = 0,
-    ScanPlan = 1
+    ScanPlan = 1,
+    RetryFailedBatches = 2
 }
 
 public class BranchGenerationTask : AggregateRoot<string>
@@ -51,6 +52,7 @@ public class BranchGenerationTask : AggregateRoot<string>
 
     [StringLength(40)]
     public string? TargetCommitId { get; set; }
+    public string? RetryPlanId { get; set; }
 
     [ForeignKey("RepositoryId")]
     public virtual Repository? Repository { get; set; }

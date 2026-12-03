@@ -1,8 +1,10 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 using OpenDeepWiki.EFCore;
 using OpenDeepWiki.Endpoints;
 using OpenDeepWiki.Entities;
@@ -14,6 +16,68 @@ namespace OpenDeepWiki.Tests.Services.Repositories;
 
 public class BranchGenerationTaskServiceTests
 {
+    [Fact]
+    public async Task FailedBatchRetryRequiresMatchingCheckpointAndKeepsPublishedDocuments()
+    {
+        using var context = CreateContext();
+        var repository = SeedRepository(context, RepositoryStatus.Failed);
+        var ids = SeedBranchWithDocument(context, repository.Id, "main");
+        await context.SaveChangesAsync();
+        var service = CreateService(context);
+        var branch = await context.RepositoryBranches.SingleAsync();
+        var language = await context.BranchLanguages.SingleAsync();
+        var document = await context.DocFiles.SingleAsync();
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        branch.DeepScanPlanJson = JsonSerializer.Serialize(new DeepScanPlan("plan", "source-version", "AI",
+            null, null, DateTime.UtcNow, [], [], 0), options);
+        language.DeepScanProgressJson = JsonSerializer.Serialize(new DeepScanProgress("old-plan", "source-version",
+            DateTime.UtcNow, [new ScanBatchResult("root", "page", [], ["模型未生成有效文档"], 0)]), options);
+        await context.SaveChangesAsync();
+        Assert.Equal("NO_FAILED_BATCHES", (await service.EnqueueFailedBatchRetryAsync(repository.Id, ids.BranchId)).ErrorCode);
+
+        language.DeepScanProgressJson = JsonSerializer.Serialize(
+            DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson)! with { PlanId = "plan" }, options);
+        await context.SaveChangesAsync();
+        var retry = await service.EnqueueFailedBatchRetryAsync(repository.Id, ids.BranchId);
+        var duplicate = await service.EnqueueFailedBatchRetryAsync(repository.Id, ids.BranchId);
+        Assert.True(retry.Success);
+        Assert.Equal(BranchGenerationTaskMode.RetryFailedBatches, retry.Task!.Mode);
+        Assert.Equal("plan", retry.Task.RetryPlanId);
+        Assert.Equal(retry.Task.Id, duplicate.Task?.Id);
+        Assert.Equal(retry.Task.Id, (await context.RepositoryGenerationLocks.SingleAsync()).OwnerId);
+        Assert.Equal(document.Id, (await context.DocFiles.SingleAsync()).Id);
+        Assert.Equal(RepositoryStatus.Failed, repository.Status);
+    }
+
+    [Fact]
+    public async Task FailedBatchWorkerNeverFetchesNewSourceWhenOriginalWorkspaceIsMissing()
+    {
+        using var context = CreateContext();
+        var repository = SeedRepository(context, RepositoryStatus.Failed);
+        var saved = SeedBranchWithDocument(context, repository.Id, "main");
+        await context.SaveChangesAsync();
+        var branch = await context.RepositoryBranches.SingleAsync();
+        var language = await context.BranchLanguages.SingleAsync();
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        branch.DeepScanPlanJson = JsonSerializer.Serialize(new DeepScanPlan("plan", "original-commit", "AI",
+            null, null, DateTime.UtcNow, [], [], 0), options);
+        language.DeepScanProgressJson = JsonSerializer.Serialize(new DeepScanProgress("plan", "original-commit",
+            DateTime.UtcNow, [new ScanBatchResult("root", "page", [], ["模型未生成有效文档"], 0)]), options);
+        await context.SaveChangesAsync();
+        var task = (await CreateService(context).EnqueueFailedBatchRetryAsync(repository.Id, saved.BranchId)).Task!;
+        var analyzer = new Mock<IRepositoryAnalyzer>(MockBehavior.Strict);
+        analyzer.Setup(item => item.FindSavedScanWorkspaceAsync(repository, "main", "original-commit", It.IsAny<CancellationToken>()))
+            .ReturnsAsync((RepositoryWorkspace?)null);
+        using var services = new ServiceCollection().AddSingleton(analyzer.Object).BuildServiceProvider();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BranchGenerationWorker.RetryFailedBatchesAsync(services, context, repository, branch, task, default));
+
+        Assert.Contains("original-commit", error.Message);
+        Assert.Single(await context.DocFiles.ToListAsync());
+        analyzer.VerifyAll();
+    }
+
     [Fact]
     public async Task EvaluationCanQueueWhileTheSameBranchHasAnActiveGeneration()
     {

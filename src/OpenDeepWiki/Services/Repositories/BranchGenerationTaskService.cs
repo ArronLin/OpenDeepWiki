@@ -8,6 +8,8 @@ public interface IBranchGenerationTaskService
 {
     Task<BranchGenerationTaskResult> EnqueueScanPlanAsync(string repositoryId, string branchId,
         CancellationToken cancellationToken = default);
+    Task<BranchGenerationTaskResult> EnqueueFailedBatchRetryAsync(string repositoryId, string branchId,
+        CancellationToken cancellationToken = default);
     Task<BranchGenerationTaskResult> EnqueueFullGenerationAsync(
         string repositoryId,
         string branchId,
@@ -46,6 +48,10 @@ public sealed class BranchGenerationTaskService(
         string? requestedBy = null, int priority = 100, CancellationToken cancellationToken = default) =>
         EnqueueAsync(repositoryId, branchId, BranchGenerationTaskMode.Full, requestedBy, priority, cancellationToken);
 
+    public Task<BranchGenerationTaskResult> EnqueueFailedBatchRetryAsync(string repositoryId, string branchId,
+        CancellationToken cancellationToken = default) =>
+        EnqueueAsync(repositoryId, branchId, BranchGenerationTaskMode.RetryFailedBatches, null, 100, cancellationToken);
+
     private async Task<BranchGenerationTaskResult> EnqueueAsync(
         string repositoryId,
         string branchId,
@@ -74,7 +80,7 @@ public sealed class BranchGenerationTaskService(
             return new BranchGenerationTaskResult(false, ErrorCode: "BRANCH_NOT_FOUND", ErrorMessage: "分支不存在");
         }
 
-        if (mode == BranchGenerationTaskMode.Full && repository.Status is (RepositoryStatus.Pending or RepositoryStatus.Processing))
+        if (mode != BranchGenerationTaskMode.ScanPlan && repository.Status is (RepositoryStatus.Pending or RepositoryStatus.Processing))
         {
             return new BranchGenerationTaskResult(false, ErrorCode: "REPOSITORY_GENERATION_ACTIVE", ErrorMessage: "仓库正在处理中，无法创建 branch 生成任务");
         }
@@ -82,9 +88,22 @@ public sealed class BranchGenerationTaskService(
         var activeBranchTask = await FindActiveBranchTaskAsync(repositoryId, branchId, mode, cancellationToken);
         if (activeBranchTask is not null)
         {
-            if (mode == BranchGenerationTaskMode.ScanPlan && activeBranchTask.Mode == mode)
+            if (mode != BranchGenerationTaskMode.Full && activeBranchTask.Mode == mode && activeBranchTask.BranchId == branchId)
                 return new BranchGenerationTaskResult(true, activeBranchTask);
             return new BranchGenerationTaskResult(false, activeBranchTask, "BRANCH_GENERATION_ACTIVE", "已有进行中的 branch 生成任务");
+        }
+
+        DeepScanPlan? retryPlan = null;
+        if (mode == BranchGenerationTaskMode.RetryFailedBatches)
+        {
+            retryPlan = DeepRepositoryScan.ReadPlan(branch.DeepScanPlanJson);
+            if (retryPlan is null)
+                return new BranchGenerationTaskResult(false, ErrorCode: "NO_FAILED_BATCHES", ErrorMessage: "没有可重试的失败批次");
+            var checkpoints = await context.BranchLanguages.AsNoTracking()
+                .Where(item => item.RepositoryBranchId == branchId && !item.IsDeleted)
+                .Select(item => item.DeepScanProgressJson).ToListAsync(cancellationToken);
+            if (!checkpoints.Any(item => DeepRepositoryScan.HasFailedBatches(DeepRepositoryScan.ReadProgress(item), retryPlan)))
+                return new BranchGenerationTaskResult(false, ErrorCode: "NO_FAILED_BATCHES", ErrorMessage: "没有可重试的失败批次");
         }
 
         var task = new BranchGenerationTask
@@ -97,6 +116,7 @@ public sealed class BranchGenerationTaskService(
             Priority = priority,
             IsManualTrigger = true,
             RequestedBy = requestedBy,
+            RetryPlanId = retryPlan?.Id,
             CreatedAt = DateTime.UtcNow
         };
 
@@ -123,7 +143,7 @@ public sealed class BranchGenerationTaskService(
                 ActiveLock: await lockService.GetLockAsync(repositoryId, cancellationToken));
         }
 
-        if (mode == BranchGenerationTaskMode.Full)
+        if (mode != BranchGenerationTaskMode.ScanPlan)
         {
             branch.GenerationStatus = BranchGenerationTaskStatus.Pending;
             branch.LastGenerationTaskId = task.Id;
@@ -240,7 +260,7 @@ public sealed class BranchGenerationTaskService(
         task.CompletedAt = null;
         task.UpdateTimestamp();
 
-        if (task.Mode == BranchGenerationTaskMode.Full)
+        if (task.Mode != BranchGenerationTaskMode.ScanPlan)
             branch.LastGenerationTaskId = task.Id;
         context.BranchGenerationTasks.Update(task);
         try
@@ -311,7 +331,7 @@ public sealed class BranchGenerationTaskService(
         var branch = await context.RepositoryBranches
             .FirstOrDefaultAsync(item => item.Id == task.BranchId && !item.IsDeleted, cancellationToken);
 
-        if (branch is not null && task.Mode == BranchGenerationTaskMode.Full)
+        if (branch is not null && task.Mode != BranchGenerationTaskMode.ScanPlan)
         {
             branch.GenerationStatus = target;
             branch.LastGenerationTaskId = task.Id;
@@ -339,7 +359,9 @@ public sealed class BranchGenerationTaskService(
         return await context.BranchGenerationTasks
             .Where(item => !item.IsDeleted &&
                            item.RepositoryId == repositoryId &&
-                           item.Mode == mode && (mode != BranchGenerationTaskMode.ScanPlan || item.BranchId == branchId) &&
+                           (mode == BranchGenerationTaskMode.ScanPlan
+                               ? item.Mode == mode && item.BranchId == branchId
+                               : item.Mode != BranchGenerationTaskMode.ScanPlan) &&
                            (item.Status == BranchGenerationTaskStatus.Pending ||
                             item.Status == BranchGenerationTaskStatus.Processing))
             .OrderByDescending(item => item.Priority)

@@ -24,7 +24,7 @@ public sealed record ScanBatchResult(string Module, string Page, ScanEvidence[] 
     string[]? CitedFiles = null, bool GapFollowUpAttempted = false, bool SkippedEmpty = false,
     bool SkippedBinary = false);
 public sealed record DeepScanProgress(string PlanId, string Commit, DateTime StartedAt,
-    List<ScanBatchResult> Batches, DateTime? FinishedAt = null);
+    List<ScanBatchResult> Batches, DateTime? FinishedAt = null, int? BatchSize = null);
 
 public sealed class DeepRepositoryScan(
     IContext context, IContextFactory contextFactory, IOptionsMonitor<WikiGeneratorOptions> options, IAiProviderResolver models,
@@ -46,8 +46,12 @@ public sealed class DeepRepositoryScan(
         string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<DeepScanProgress>(json, Json);
 
     internal static bool HasFailedBatches(DeepScanProgress? progress, DeepScanPlan plan) =>
-        progress?.PlanId == plan.Id && progress.Commit == plan.Commit &&
-        progress.Batches.Any(batch => batch.Gaps.Contains(MissingDocument));
+        CountFailedBatches(progress, plan) > 0;
+
+    internal static int CountFailedBatches(DeepScanProgress? progress, DeepScanPlan plan) =>
+        progress?.PlanId == plan.Id && progress.Commit == plan.Commit
+            ? progress.Batches.Count(batch => batch.Gaps.Contains(MissingDocument))
+            : 0;
 
     public async Task<DeepScanPlan?> EnsureAsync(RepositoryWorkspace workspace, string branchId, CancellationToken ct)
     {
@@ -233,7 +237,7 @@ public sealed class DeepRepositoryScan(
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
 
     public async Task GenerateAsync(RepositoryWorkspace workspace, BranchLanguage language, DeepScanPlan plan,
-        CancellationToken ct)
+        CancellationToken ct, bool failedOnly = false)
     {
         var settings = options.CurrentValue;
         var repositoryId = await context.RepositoryBranches.Where(branch => branch.Id == language.RepositoryBranchId)
@@ -251,6 +255,8 @@ public sealed class DeepRepositoryScan(
                         sourceCache[excerpt.Evidence.Path] = excerpt;
         }
         var progress = ReadProgress(language.DeepScanProgressJson);
+        if (failedOnly && (workspace.CommitId != plan.Commit || progress?.PlanId != plan.Id || progress.Commit != plan.Commit))
+            throw new InvalidOperationException("找不到原扫描计划的续跑进度，已保留现有文档");
         if (progress?.PlanId != plan.Id)
             progress = new DeepScanProgress(plan.Id, plan.Commit, DateTime.UtcNow, []);
         var catalogs = await context.DocCatalogs.Where(item => item.BranchLanguageId == language.Id && !item.IsDeleted)
@@ -264,14 +270,12 @@ public sealed class DeepRepositoryScan(
         var pendingGaps = progress.Batches.Where(item => savedPages.Contains(item.Page) &&
             item.Gaps.Length > 0 && !item.GapFollowUpAttempted)
             .ToDictionary(item => item.Page, StringComparer.Ordinal);
-        var size = Math.Clamp(settings.MaxDocumentSourceToolCalls, 1, 8);
+        var size = progress.BatchSize ?? (failedOnly
+            ? ResolveLegacyBatchSize(plan, progress)
+            : Math.Clamp(settings.MaxDocumentSourceToolCalls, 1, 8));
+        progress = progress with { BatchSize = size, FinishedAt = null };
         using var persist = new SemaphoreSlim(1);
-        var assignments = plan.Modules.SelectMany((module, index) =>
-        {
-            var modulePath = "scan-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(module.Root)))[..16].ToLowerInvariant();
-            return module.RequiredFiles.Chunk(size).Select((files, batchIndex) =>
-                new ScanAssignment(module, index + 1, files, batchIndex + 1, modulePath));
-        }).ToArray();
+        var assignments = BuildAssignments(plan, size).ToArray();
         // A failed first pass can be resumed by retrying only its failed batches.
         var failedPages = progress.Batches.Where(item => item.Gaps.Contains(MissingDocument))
             .Select(item => item.Page).ToHashSet(StringComparer.Ordinal);
@@ -282,15 +286,22 @@ public sealed class DeepRepositoryScan(
             MaxDegreeOfParallelism = Math.Clamp(settings.ParallelCount, 1, 12),
             CancellationToken = ct
         };
-        await Parallel.ForEachAsync(assignments.Where(entry => !savedPages.Contains(entry.Page)), concurrency,
+        await Parallel.ForEachAsync(assignments.Where(entry => !savedPages.Contains(entry.Page) &&
+            (!failedOnly || failedPages.Contains(entry.Page))), concurrency,
             (entry, token) => GenerateBatchAsync(entry, null, token));
-        if (progress.Batches.Any(item => item.Gaps.Contains(MissingDocument)))
+        var remainingFailures = progress.Batches.Any(item => item.Gaps.Contains(MissingDocument));
+        if (remainingFailures && !failedOnly)
             throw new InvalidOperationException("深度扫描有未生成的批次，请查看扫描进度并重试");
-        if (!retryFailedOnly)
+        if (!failedOnly && !retryFailedOnly)
             await Parallel.ForEachAsync(assignments.Where(entry => pendingGaps.ContainsKey(entry.Page)), concurrency,
                 (entry, token) => GenerateBatchAsync(entry, pendingGaps[entry.Page], token));
 
-        language.DeepScanProgressJson = JsonSerializer.Serialize(progress with { FinishedAt = DateTime.UtcNow }, Json);
+        var recordedPages = catalogs.Where(page => page.DocFileId != null).Select(page => page.Path)
+            .Concat(progress.Batches.Where(batch => batch.SkippedEmpty || batch.SkippedBinary).Select(batch => batch.Page))
+            .ToHashSet(StringComparer.Ordinal);
+        if (!remainingFailures && assignments.All(entry => recordedPages.Contains(entry.Page)))
+            progress = progress with { FinishedAt = DateTime.UtcNow };
+        language.DeepScanProgressJson = JsonSerializer.Serialize(progress, Json);
         await context.SaveChangesAsync(ct);
 
         async ValueTask GenerateBatchAsync(ScanAssignment entry, ScanBatchResult? previous, CancellationToken batchToken)
@@ -442,6 +453,38 @@ public sealed class DeepRepositoryScan(
             logger.LogInformation("Deep scan branch {Branch}, module {Module}, batch {Batch}: {Read} reads and {Gaps} gaps",
                 workspace.BranchName, module.Root, batchIndex, evidence.Length, missing.Count + unanswered.Length);
         }
+    }
+
+    private static IEnumerable<ScanAssignment> BuildAssignments(DeepScanPlan plan, int size) =>
+        plan.Modules.SelectMany((module, index) =>
+        {
+            var modulePath = "scan-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(module.Root)))[..16].ToLowerInvariant();
+            return module.RequiredFiles.Chunk(size).Select((files, batchIndex) =>
+                new ScanAssignment(module, index + 1, files, batchIndex + 1, modulePath));
+        });
+
+    private static int ResolveLegacyBatchSize(DeepScanPlan plan, DeepScanProgress progress)
+    {
+        var requiredByModule = plan.Modules.ToDictionary(module => module.Root,
+            module => module.RequiredFiles.ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
+        var evidence = progress.Batches.ToDictionary(row => row.Page, row =>
+            row.Reads.Select(read => read.Path).Concat(row.Gaps)
+                .Where(path => requiredByModule.TryGetValue(row.Module, out var required) && required.Contains(path))
+                .ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
+        var failures = progress.Batches.Where(row => row.Gaps.Contains(MissingDocument)).Select(row => row.Page).ToArray();
+        Dictionary<string, string[]>? previous = null;
+        var matchedSize = 0;
+        for (var size = 1; size <= 8; size++)
+        {
+            var candidate = BuildAssignments(plan, size).ToDictionary(row => row.Page, row => row.Files, StringComparer.Ordinal);
+            if (!evidence.All(row => candidate.TryGetValue(row.Key, out var files) && row.Value.IsSubsetOf(files)))
+                continue;
+            if (previous is not null && failures.Any(page => !previous[page].SequenceEqual(candidate[page])))
+                throw new InvalidOperationException("无法确认旧计划的批次范围，已保留现有文档");
+            previous = candidate;
+            matchedSize = size;
+        }
+        return matchedSize > 0 ? matchedSize : throw new InvalidOperationException("找不到原批次范围，已保留现有文档");
     }
 
     private sealed record ScanAssignment(ScanModule Module, int ModuleOrder, string[] Files, int BatchIndex, string ModulePath)

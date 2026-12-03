@@ -198,6 +198,25 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
         return null;
     }
 
+    public async Task<RepositoryWorkspace?> FindSavedScanWorkspaceAsync(Entities.Repository repository, string branchName,
+        string commitId, CancellationToken cancellationToken)
+    {
+        if (commitId.Length == 40)
+            return FindSavedGitWorkspace(repository, branchName, commitId);
+        var source = RepositorySource.Parse(repository.GitUrl);
+        var checkout = GetWorkingDirectory(repository.OrgName, repository.RepoName, branchName);
+        if (source.SourceType is not (RepositorySourceType.Archive or RepositorySourceType.LocalDirectory) ||
+            !Directory.Exists(checkout) || File.GetAttributes(checkout).HasFlag(FileAttributes.ReparsePoint) ||
+            !string.Equals(await ComputeDirectorySnapshotIdAsync(checkout, cancellationToken), commitId, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return new RepositoryWorkspace
+        {
+            WorkingDirectory = checkout, CommitId = commitId, Organization = repository.OrgName,
+            RepositoryName = repository.RepoName, SourceType = source.SourceType,
+            SourceLocation = source.Location, BranchName = branchName
+        };
+    }
+
     private async Task<RepositoryWorkspace> PrepareWorkspaceCoreAsync(Entities.Repository repository,
         string branchName, string? previousCommitId, bool planning, CancellationToken cancellationToken)
     {

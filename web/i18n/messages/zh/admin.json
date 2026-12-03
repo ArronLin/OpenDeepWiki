@@ -403,6 +403,11 @@
         "filesRead": "个已读文件",
         "partial": "部分完成",
         "pauseTask": "暂停任务",
+        "retryFailedBatches": "重试失败批次",
+        "batchRetryWaiting": "等待重试…",
+        "batchRetryRunning": "正在重试失败批次…",
+        "batchRetryQueued": "已排队，将按原源码版本重试失败批次",
+        "batchRetryError": "未能重试失败批次",
         "cancelTask": "取消任务",
         "noPlan": "暂无策略数据",
         "saveFirst": "扫描策略已被修改，请先保存"

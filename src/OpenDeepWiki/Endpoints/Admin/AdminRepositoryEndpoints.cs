@@ -147,6 +147,7 @@ public static class AdminRepositoryEndpoints
                     .Select(item => new { item.LanguageCode, item.DeepScanProgressJson }).ToListAsync(cancellationToken);
                 result.DeepProgress = entries.Select(item => new DeepScanLanguageProgress(item.LanguageCode,
                     DeepRepositoryScan.ReadProgress(item.DeepScanProgressJson))).ToArray();
+                result.FailedBatchCount = result.DeepProgress.Sum(item => DeepRepositoryScan.CountFailedBatches(item.Progress, plan));
             }
             return Results.Ok(new { success = true, data = result });
         })
@@ -188,6 +189,20 @@ public static class AdminRepositoryEndpoints
         })
         .WithName("AdminReevaluateRepositoryScanPlan")
         .WithSummary("重新评估仓库扫描策略");
+
+        repoGroup.MapPost("/{id}/branches/{branchId}/retry-failed-batches", async (
+            string id, string branchId, [FromServices] IBranchGenerationTaskService taskService,
+            CancellationToken cancellationToken) =>
+        {
+            var result = await taskService.EnqueueFailedBatchRetryAsync(id, branchId, cancellationToken);
+            if (result.Success)
+                return Results.Accepted(value: BranchGenerationTaskResponse.FromTask(result.Task!));
+            var error = new { success = false, message = result.ErrorMessage };
+            return result.ErrorCode is "REPOSITORY_NOT_FOUND" or "BRANCH_NOT_FOUND"
+                ? Results.NotFound(error) : Results.Conflict(error);
+        })
+        .WithName("AdminRetryFailedBatches")
+        .WithSummary("按原扫描计划重试失败的文档生成批次");
 
         // 触发仓库全量重生成
         repoGroup.MapPost("/{id}/regenerate", async (

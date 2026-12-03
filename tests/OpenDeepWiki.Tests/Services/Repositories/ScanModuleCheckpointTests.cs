@@ -147,7 +147,9 @@ public sealed class ScanModuleCheckpointTests
             var binaryModule = new ScanModule("binary", "Binary", ["resource.qm"], ["resource.qm"], ["entry?"], [], []);
             File.WriteAllBytes(Path.Combine(root.FullName, "resource.qm"), [1, 0, 2]);
             var binaryPage = "scan-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("binary")))[..16].ToLowerInvariant() + "/1";
-            var legacyPlan = plan with { Modules = [.. plan.Modules, emptyModule, binaryModule] };
+            var unattemptedModule = new ScanModule("later", "Later", ["later.txt"], ["later.txt"], ["entry?"], [], []);
+            File.WriteAllText(Path.Combine(root.FullName, "later.txt"), "later");
+            var legacyPlan = plan with { Modules = [.. plan.Modules, emptyModule, binaryModule, unattemptedModule] };
             var savedAlpha = await context.DocFiles.FindAsync(alphaId);
             var savedContent = savedAlpha!.Content;
             betaCatalog.DocFileId = null;
@@ -156,17 +158,24 @@ public sealed class ScanModuleCheckpointTests
             progress.Batches.AddRange([alpha with { Gaps = ["keep this draft"] }, beta with { Gaps = [missing] },
                 new ScanBatchResult("empty", emptyPage, [], [missing], 0),
                 new ScanBatchResult("binary", binaryPage, [], [missing], 0)]);
-            language.DeepScanProgressJson = JsonSerializer.Serialize(progress, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            language.DeepScanProgressJson = JsonSerializer.Serialize(progress with { BatchSize = null },
+                new JsonSerializerOptions(JsonSerializerDefaults.Web));
             await context.SaveChangesAsync();
             generationCalls.Clear();
             truncateBetaReply = true;
 
-            await scan.GenerateAsync(workspace, language, legacyPlan, default);
+            workspace.CommitId = "unexpected-version";
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                scan.GenerateAsync(workspace, language, legacyPlan, default, failedOnly: true));
+            Assert.Empty(generationCalls);
+            workspace.CommitId = legacyPlan.Commit;
+            await scan.GenerateAsync(workspace, language, legacyPlan, default, failedOnly: true);
 
             Assert.Equal(new[] { "beta", "beta" }, generationCalls.Select(call => call.Root));
             Assert.Equal(savedContent, savedAlpha.Content);
             var resumed = DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson)!;
-            Assert.NotNull(resumed.FinishedAt);
+            Assert.Null(resumed.FinishedAt);
+            Assert.DoesNotContain(resumed.Batches, batch => batch.Module == "later");
             Assert.True(resumed.Batches.Single(batch => batch.Page == emptyPage).SkippedEmpty);
             Assert.True(resumed.Batches.Single(batch => batch.Page == binaryPage).SkippedBinary);
             Assert.NotNull(betaCatalog.DocFileId);
@@ -174,6 +183,7 @@ public sealed class ScanModuleCheckpointTests
             Assert.Contains("# Recovered page", recoveredBeta!.Content);
             Assert.DoesNotContain(DeepRepositoryScan.PageEndMarker, recoveredBeta.Content);
 
+            File.Delete(Path.Combine(root.FullName, "later.txt"));
             workspace.CommitId = "version-two";
             calls.Clear();
             var changed = await scan.EvaluateAsync(workspace, branch, true, default);

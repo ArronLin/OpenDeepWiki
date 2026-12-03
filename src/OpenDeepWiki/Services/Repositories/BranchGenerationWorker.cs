@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using OpenDeepWiki.Cache.Abstractions;
 using OpenDeepWiki.EFCore;
 using OpenDeepWiki.Entities;
 using OpenDeepWiki.Services.Wiki;
@@ -70,7 +71,7 @@ public sealed class BranchGenerationWorker(
             .ThenBy(item => item.CreatedAt);
         var pendingTasks = await pending.Where(item => item.Mode == BranchGenerationTaskMode.ScanPlan)
             .Take(1).ToListAsync(stoppingToken);
-        pendingTasks.AddRange(await pending.Where(item => item.Mode == BranchGenerationTaskMode.Full)
+        pendingTasks.AddRange(await pending.Where(item => item.Mode != BranchGenerationTaskMode.ScanPlan)
             .Take(20).ToListAsync(stoppingToken));
 
         foreach (var task in pendingTasks)
@@ -185,6 +186,8 @@ public sealed class BranchGenerationWorker(
                     await analyzer.CleanupWorkspaceAsync(workspace, CancellationToken.None);
                 }
             }
+            else if (task.Mode == BranchGenerationTaskMode.RetryFailedBatches)
+                targetCommitId = await RetryFailedBatchesAsync(scope.ServiceProvider, context, repository, branch, task, job.Token);
             else targetCommitId = await branchProcessor.ProcessBranchAsync(
                 context,
                 repository,
@@ -199,7 +202,7 @@ public sealed class BranchGenerationWorker(
             task.CompletedAt = DateTime.UtcNow;
             task.UpdateTimestamp();
 
-            if (task.Mode == BranchGenerationTaskMode.Full)
+            if (task.Mode != BranchGenerationTaskMode.ScanPlan)
             {
                 branch.GenerationStatus = BranchGenerationTaskStatus.Completed;
                 branch.LastGenerationTaskId = task.Id;
@@ -209,6 +212,22 @@ public sealed class BranchGenerationWorker(
             }
 
             await context.SaveChangesAsync(stoppingToken);
+            if (task.Mode == BranchGenerationTaskMode.RetryFailedBatches && repository.IsPublic &&
+                scope.ServiceProvider.GetService<ICache>() is { } cache)
+            {
+                try
+                {
+                    await cache.SetAsync(RepositoryPublicReadCache.BuildVersionKey(repository.OrgName, repository.RepoName),
+                        Guid.NewGuid().ToString("N"), new CacheEntryOptions
+                        {
+                            AbsoluteExpirationRelativeToNow = RepositoryPublicReadCache.VersionTtl
+                        });
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Could not invalidate public repository cache after batch retry");
+                }
+            }
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested && job.IsCancellationRequested)
         {
@@ -219,7 +238,7 @@ public sealed class BranchGenerationWorker(
             stored.RequestedStopStatus = null;
             stored.CompletedAt = DateTime.UtcNow;
             stored.UpdateTimestamp();
-            if (stored.Mode == BranchGenerationTaskMode.Full)
+            if (stored.Mode != BranchGenerationTaskMode.ScanPlan)
             {
                 var branch = await statusContext.RepositoryBranches.FindAsync(stored.BranchId);
                 if (branch is not null)
@@ -251,6 +270,53 @@ public sealed class BranchGenerationWorker(
             await monitor;
             await coordinator.ReleaseAsync(context, lease, CancellationToken.None);
         }
+    }
+
+    internal static async Task<string> RetryFailedBatchesAsync(IServiceProvider services, IContext context,
+        Repository repository, RepositoryBranch branch, BranchGenerationTask task, CancellationToken cancellationToken)
+    {
+        var plan = DeepRepositoryScan.ReadPlan(branch.DeepScanPlanJson);
+        if (plan is null || plan.Id != task.RetryPlanId)
+            throw new InvalidOperationException("原扫描计划已变更，无法继续重试，已保留现有文档");
+
+        var languages = await context.BranchLanguages.Where(language =>
+            language.RepositoryBranchId == branch.Id && !language.IsDeleted).ToListAsync(cancellationToken);
+        var failedLanguages = languages.Where(language => DeepRepositoryScan.HasFailedBatches(
+            DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson), plan)).ToArray();
+        if (failedLanguages.Length == 0)
+        {
+            if (languages.All(language => DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson)?.PlanId != plan.Id))
+                throw new InvalidOperationException("找不到原计划的续跑进度，已保留现有文档");
+        }
+        else
+        {
+            var analyzer = services.GetRequiredService<IRepositoryAnalyzer>();
+            var workspace = await analyzer.FindSavedScanWorkspaceAsync(repository, branch.BranchName, plan.Commit, cancellationToken)
+                ?? throw new InvalidOperationException($"找不到原源码版本 {plan.Commit}，已保留现有文档");
+            var scan = services.GetRequiredService<DeepRepositoryScan>();
+            foreach (var language in failedLanguages)
+                await scan.GenerateAsync(workspace, language, plan, cancellationToken, failedOnly: true);
+        }
+
+        var progress = languages.Select(language => DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson)).ToArray();
+        var failedCount = progress.Sum(item => DeepRepositoryScan.CountFailedBatches(item, plan));
+        if (failedCount > 0)
+            throw new InvalidOperationException($"仍有 {failedCount} 个批次生成失败，可再次重试");
+
+        if (progress.All(item => item?.PlanId == plan.Id && item.FinishedAt != null))
+        {
+            branch.LastCommitId = plan.Commit;
+            branch.LastProcessedAt = DateTime.UtcNow;
+            if (repository.Status == RepositoryStatus.Failed && !await context.RepositoryBranches.AnyAsync(item =>
+                    item.RepositoryId == repository.Id && item.Id != branch.Id && !item.IsDeleted &&
+                    (item.LastProcessedAt == null || item.GenerationStatus == BranchGenerationTaskStatus.Failed),
+                    cancellationToken))
+            {
+                repository.Status = RepositoryStatus.Completed;
+                repository.UpdateTimestamp();
+            }
+        }
+        return plan.Commit;
     }
 
     private async Task MonitorStopRequestAsync(string taskId, CancellationTokenSource job)
@@ -318,7 +384,7 @@ public sealed class BranchGenerationWorker(
             var branch = await context.RepositoryBranches
                 .FirstOrDefaultAsync(item => item.Id == task.BranchId && item.RepositoryId == task.RepositoryId && !item.IsDeleted, stoppingToken);
 
-            if (branch is not null && task.Mode == BranchGenerationTaskMode.Full)
+            if (branch is not null && task.Mode != BranchGenerationTaskMode.ScanPlan)
             {
                 branch.GenerationStatus = BranchGenerationTaskStatus.Processing;
                 branch.LastGenerationTaskId = task.Id;
@@ -354,7 +420,7 @@ public sealed class BranchGenerationWorker(
         fallbackTask.ErrorMessage = null;
         fallbackTask.UpdateTimestamp();
 
-        if (fallbackBranch is not null && fallbackTask.Mode == BranchGenerationTaskMode.Full)
+        if (fallbackBranch is not null && fallbackTask.Mode != BranchGenerationTaskMode.ScanPlan)
         {
             fallbackBranch.GenerationStatus = BranchGenerationTaskStatus.Processing;
             fallbackBranch.LastGenerationTaskId = fallbackTask.Id;
@@ -418,7 +484,7 @@ public sealed class BranchGenerationWorker(
         var branch = await context.RepositoryBranches
             .FirstOrDefaultAsync(item => item.Id == task.BranchId && !item.IsDeleted, cancellationToken);
 
-        if (branch is not null && task.Mode == BranchGenerationTaskMode.Full)
+        if (branch is not null && task.Mode != BranchGenerationTaskMode.ScanPlan)
         {
             branch.GenerationStatus = BranchGenerationTaskStatus.Failed;
             branch.LastGenerationTaskId = task.Id;

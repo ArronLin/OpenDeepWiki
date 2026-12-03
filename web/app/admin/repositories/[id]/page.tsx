@@ -59,6 +59,7 @@ import {
   getRepositoryManagement,
   regenerateRepositoryDocument,
   retryBranchGenerationTask,
+  retryFailedRepositoryBatches,
   retryIncrementalUpdateTask,
   syncRepositoryStats,
   triggerRepositoryIncrementalUpdate,
@@ -166,6 +167,7 @@ export default function AdminRepositoryManagementPage() {
   const [extraExcludedDirsInput, setExtraExcludedDirsInput] = useState<string>("");
   const [savingScanPlan, setSavingScanPlan] = useState(false);
   const [submittingEvaluation, setSubmittingEvaluation] = useState(false);
+  const [submittingFailedBatchRetry, setSubmittingFailedBatchRetry] = useState(false);
   const [evaluationBaseline, setEvaluationBaseline] = useState<{
     taskId: string;
     plan: AdminRepositoryScanPlan["deepPlan"];
@@ -240,6 +242,13 @@ export default function AdminRepositoryManagementPage() {
       ?? branchGenerationTasks.find((task) => task.branchId === selectedBranch.id)
       ?? null;
   }, [branchGenerationTasks, selectedBranch]);
+  const failedBatchRetryStatus = selectedBranchTask?.mode === "RetryFailedBatches"
+    ? normalizeTaskStatus(selectedBranchTask.status)
+    : null;
+  const retryingFailedBatches = failedBatchRetryStatus === "pending" || failedBatchRetryStatus === "processing";
+  const activeBatchRetry = branchGenerationTasks.some(task => task.mode === "RetryFailedBatches" &&
+    ["pending", "processing"].includes(normalizeTaskStatus(task.status)));
+  const hasFailedBatches = (scanPlan?.failedBatchCount ?? 0) > 0;
 
   const repositoryStatusKey = useMemo(
     () => (repository ? repositoryStatusFromNumber(repository.status) : null),
@@ -960,6 +969,25 @@ export default function AdminRepositoryManagementPage() {
     }
   };
 
+  const handleRetryFailedBatches = async () => {
+    if (!selectedBranchId || !hasFailedBatches || controlInFlight.current || retryingFailedBatches) return;
+    controlInFlight.current = true;
+    setSubmittingFailedBatchRetry(true);
+    try {
+      const task = await retryFailedRepositoryBatches(repositoryId, selectedBranchId);
+      updateBranchTaskInState(task);
+      setLogBranchFilter(task.branchId);
+      setLogTaskFilter(task.taskId);
+      toast.success(t("admin.repositories.management.scanPlan.batchRetryQueued"));
+      await loadBaseData({ silent: true });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("admin.repositories.management.scanPlan.batchRetryError"));
+    } finally {
+      controlInFlight.current = false;
+      setSubmittingFailedBatchRetry(false);
+    }
+  };
+
   const handleBranchFullGeneration = async (branchId: string) => {
     if (!repositoryId) return;
     setBranchTaskCreatingId(branchId);
@@ -1426,11 +1454,25 @@ export default function AdminRepositoryManagementPage() {
               {isGraphifyGenerating ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Sparkles className="mr-1.5 h-3.5 w-3.5" />}
               {t("admin.repositories.management.generateGraphify")}
             </Button>
+            {(hasFailedBatches || retryingFailedBatches || submittingFailedBatchRetry) && (
+              <Button size="sm" onClick={handleRetryFailedBatches}
+                aria-busy={submittingFailedBatchRetry || retryingFailedBatches}
+                disabled={submittingFailedBatchRetry || branchGenerationSummary.active > 0 ||
+                  repositoryStatusKey === "Pending" || repositoryStatusKey === "Processing" || activeControlAction !== null}>
+                {submittingFailedBatchRetry || retryingFailedBatches
+                  ? <Loader2 aria-hidden="true" className="size-4 motion-safe:animate-spin" />
+                  : <RotateCcw aria-hidden="true" className="size-4" />}
+                {t(`admin.repositories.management.scanPlan.${submittingFailedBatchRetry || retryingFailedBatches
+                  ? failedBatchRetryStatus === "processing" ? "batchRetryRunning" : "batchRetryWaiting"
+                  : "retryFailedBatches"}`)}
+              </Button>
+            )}
             {availableControlActions.map((action) => {
               if (action === "restart") {
                 return (
                   <RepositoryRestartButton key={action} size="sm" variant="destructive"
                     status={repositoryStatusKey} activeAction={activeControlAction}
+                    disabled={submittingFailedBatchRetry || activeBatchRetry}
                     onClick={() => handleRepositoryControl(action)} />
                 );
               }

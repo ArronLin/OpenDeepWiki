@@ -11,6 +11,8 @@ public interface IRepositoryAnalyzer
     Task<RepositoryWorkspace> PreparePlanningWorkspaceAsync(Repository repository, string branchName, CancellationToken cancellationToken);
 
     RepositoryWorkspace? FindSavedGitWorkspace(Repository repository, string branchName, string commitId);
+    Task<RepositoryWorkspace?> FindSavedScanWorkspaceAsync(Repository repository, string branchName, string commitId,
+        CancellationToken cancellationToken);
 
     /// <summary>
     /// Gets the latest remote HEAD commit ID for a branch without updating the local workspace.

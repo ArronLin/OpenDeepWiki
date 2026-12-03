@@ -403,6 +403,11 @@
         "filesRead": "files read",
         "partial": "Partially complete",
         "pauseTask": "Pause task",
+        "retryFailedBatches": "Retry failed batches",
+        "batchRetryWaiting": "Waiting to retry…",
+        "batchRetryRunning": "Retrying failed batches…",
+        "batchRetryQueued": "Queued failed batches for the original source version",
+        "batchRetryError": "Could not retry failed batches",
         "cancelTask": "Cancel task",
         "noPlan": "No plan data",
         "saveFirst": "Scanning strategy modified, please save first"
