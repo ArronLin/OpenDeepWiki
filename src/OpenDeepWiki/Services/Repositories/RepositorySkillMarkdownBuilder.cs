@@ -182,9 +182,8 @@ public partial class RepositorySkillMarkdownBuilder : IRepositorySkillMarkdownBu
         {
             var itemName = EnsureUniqueName(SanitizeZipNameSegment(catalog.Title), usedNames);
             var currentPath = CombineZipPath(parentZipPath, itemName);
-            var hasChildren = catalogs.Any(child => child.ParentId == catalog.Id);
-
-            if (!hasChildren && !string.IsNullOrEmpty(catalog.DocFileId))
+            // A page may have children. Export both "Title.md" and "Title/" in that case.
+            if (!string.IsNullOrEmpty(catalog.DocFileId))
             {
                 results.Add(new SkillDocumentEntry(
                     catalog,
@@ -300,7 +299,10 @@ public partial class RepositorySkillMarkdownBuilder : IRepositorySkillMarkdownBu
 
     private static string EscapeMarkdownLinkTarget(string value)
     {
-        return value.Replace(" ", "%20");
+        // Keep directory separators and readable Unicode titles. Escape literal '%'
+        // first so a filename such as "C# (50%)" survives URL and Markdown parsing.
+        return value.Replace("%", "%25").Replace("#", "%23").Replace("?", "%3F")
+            .Replace("(", "%28").Replace(")", "%29").Replace(" ", "%20");
     }
 
     [GeneratedRegex("[^a-z0-9]+", RegexOptions.Compiled)]

@@ -64,7 +64,11 @@ public sealed class ScanModuleCheckpointTests
                 }
                 else reply = expectsMarkdown
                     ? "# Recovered page\n\n" + markdown + "\n" + DeepRepositoryScan.PageEndMarker
-                    : JsonSerializer.Serialize(new { markdown, unansweredQuestions = Array.Empty<string>() });
+                    : JsonSerializer.Serialize(new
+                    {
+                        markdown = $"# Read {payload.GetProperty("root").GetString()} settings\n\n{markdown}",
+                        unansweredQuestions = Array.Empty<string>()
+                    });
             }
             var chunk = JsonSerializer.Serialize(new { id = "chatcmpl-test", created = 1, model = "test",
                 choices = new[] { new { index = 0, delta = new { role = "assistant", content = reply }, finish_reason = "stop" } } });
@@ -120,6 +124,10 @@ public sealed class ScanModuleCheckpointTests
             var beta = progress.Batches.Single(batch => batch.Module == "beta");
             var alphaId = (await context.DocCatalogs.SingleAsync(row => row.Path == alpha.Page)).DocFileId;
             var betaCatalog = await context.DocCatalogs.SingleAsync(row => row.Path == beta.Page);
+            Assert.Equal("Read alpha settings", (await context.DocCatalogs.SingleAsync(row => row.Path == alpha.Page)).Title);
+            Assert.Equal("Recovered page", betaCatalog.Title);
+            var betaParent = await context.DocCatalogs.SingleAsync(row => row.Id == betaCatalog.ParentId);
+            betaParent.Title = "Existing module name";
             betaCatalog.DocFileId = null;
             progress.Batches.Clear();
             progress.Batches.Add(alpha with { Gaps = ["specific gap"] });
@@ -138,6 +146,10 @@ public sealed class ScanModuleCheckpointTests
                     Assert.Equal("specific gap", second.Question);
                 });
             Assert.Equal(alphaId, (await context.DocCatalogs.SingleAsync(row => row.Path == alpha.Page)).DocFileId);
+            Assert.Equal("Read alpha settings", (await context.DocCatalogs.SingleAsync(row => row.Path == alpha.Page)).Title);
+            Assert.Equal("Read beta settings", betaCatalog.Title);
+            Assert.Equal("Existing module name", betaParent.Title);
+            Assert.Equal(beta.Page, betaCatalog.Path);
             Assert.NotNull(betaCatalog.DocFileId);
 
             // Older plans may contain empty files, whose page numbers must be preserved.

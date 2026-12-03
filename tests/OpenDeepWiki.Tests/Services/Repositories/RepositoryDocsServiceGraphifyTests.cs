@@ -257,6 +257,34 @@ public class RepositoryDocsServiceGraphifyTests
     }
 
     [Fact]
+    public async Task ExportAsync_AfterCatalogRename_KeepsSlugAndBodyAndRebuildsIndexLinks()
+    {
+        await using var context = CreateContext();
+        SeedRepositoryWithDocument(context);
+        var catalog = context.DocCatalogs.Single();
+        var originalPath = catalog.Path;
+        const string title = "C# 进度报告 (50%)";
+        context.BranchLanguages.Single().SkillMarkdown = "[Overview](references/docs/Overview.md)";
+        catalog.Title = title;
+        await context.SaveChangesAsync();
+        var service = CreateService(context);
+
+        var tree = await service.GetTreeAsync(Owner, Repo, "main", "en");
+        var node = Assert.Single(tree.Nodes);
+        Assert.Equal(title, node.Title);
+        var file = Assert.IsType<FileContentResult>(await service.ExportAsync(Owner, Repo, "main", "en"));
+        using var archive = new ZipArchive(new MemoryStream(file.FileContents), ZipArchiveMode.Read);
+        var index = await ReadZipEntryAsync(archive, "SKILL.md");
+        Assert.Contains($"[{title}](references/docs/C%23%20进度报告%20%2850%25%29.md)", index);
+        Assert.DoesNotContain("Overview.md", index);
+        Assert.Equal("# Overview", await ReadZipEntryAsync(archive, $"references/docs/{node.Title}.md"));
+        using var manifest = System.Text.Json.JsonDocument.Parse(await ReadZipEntryAsync(archive, "opendeepwiki.json"));
+        var exported = manifest.RootElement.GetProperty("catalogs")[0];
+        Assert.Equal(title, exported.GetProperty("title").GetString());
+        Assert.Equal(originalPath, exported.GetProperty("path").GetString());
+    }
+
+    [Fact]
     public async Task ExportAsync_WhenSkillExportDisabled_ReturnsBadRequest()
     {
         await using var context = CreateContext();

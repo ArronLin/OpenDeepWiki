@@ -837,9 +837,10 @@ public class RepositoryDocsService(
                         new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
                 }
 
-                var skillMarkdown = string.IsNullOrWhiteSpace(language.SkillMarkdown)
-                    ? skillMarkdownBuilder.BuildSkillMarkdown(repository, branchEntity, language, catalogs, now)
-                    : language.SkillMarkdown;
+                // A catalog rename or a resumed batch can make the stored index stale.
+                // Build links from exactly the same snapshot as the manifest and files.
+                var skillMarkdown = skillMarkdownBuilder.BuildSkillMarkdown(
+                    repository, branchEntity, language, catalogs, now);
 
                 var skillEntry = archive.CreateEntry("SKILL.md");
                 await using (var skillEntryStream = skillEntry.Open())

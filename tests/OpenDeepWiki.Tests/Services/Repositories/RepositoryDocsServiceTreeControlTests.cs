@@ -1,7 +1,8 @@
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Moq;
-using OpenDeepWiki.Cache.Abstractions;
+using OpenDeepWiki.Cache.Memory;
 using OpenDeepWiki.Entities;
 using OpenDeepWiki.Services.Auth;
 using OpenDeepWiki.Services.Graphify;
@@ -96,7 +97,7 @@ public class RepositoryDocsServiceTreeControlTests
         return new RepositoryDocsService(
             context,
             new Mock<IGitPlatformService>(MockBehavior.Strict).Object,
-            new Mock<ICache>(MockBehavior.Strict).Object,
+            new MemoryCacheAdapter(new MemoryCache(new MemoryCacheOptions())),
             new Mock<IGraphifyArtifactService>(MockBehavior.Strict).Object,
             new RepositorySkillMarkdownBuilder(),
             userContext);
