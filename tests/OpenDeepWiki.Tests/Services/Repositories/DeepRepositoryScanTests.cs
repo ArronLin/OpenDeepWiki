@@ -1,4 +1,5 @@
 using OpenDeepWiki.Services.Repositories;
+using Microsoft.Extensions.AI;
 using Xunit;
 
 namespace OpenDeepWiki.Tests.Services.Repositories;
@@ -17,6 +18,7 @@ public sealed class DeepRepositoryScanTests
             foreach (var path in new[] { "mod/main.cs", "mod/generated.cs", "mod/logo.png", "mod/private.pem" })
                 File.WriteAllText(Path.Combine(root.FullName, path), "fixture");
             File.WriteAllText(Path.Combine(root.FullName, "mod/empty.txt"), "");
+            File.WriteAllBytes(Path.Combine(root.FullName, "mod/resource.mo"), [1, 0, 2]);
             LibGit2Sharp.Commands.Stage(git, "*");
             var ignores = Path.Combine(root.FullName, "mod", ".gitignore");
             File.WriteAllText(ignores, "generated.cs");
@@ -32,6 +34,7 @@ public sealed class DeepRepositoryScanTests
             var inventory = DeepRepositoryScan.InventoryCommit(snapshot, default);
             Assert.Equal(new[] { "mod/main.cs" }, inventory.Files);
             Assert.Equal(1, inventory.Excluded["empty"]);
+            Assert.Equal(1, inventory.Excluded["binary"]);
         }
         finally
         {
@@ -85,9 +88,11 @@ public sealed class DeepRepositoryScanTests
             }
 
             File.WriteAllText(Path.Combine(root.FullName, "empty.txt"), "");
+            File.WriteAllBytes(Path.Combine(root.FullName, "opaque.dat"), [1, 0, 2]);
             var result = DeepRepositoryScan.Inventory(root.FullName, CancellationToken.None);
             Assert.Equal(new[] { files[1], files[0], files[2] }, result.Files);
             Assert.Equal(1, result.Excluded["empty"]);
+            Assert.Equal(1, result.Excluded["binary"]);
             Assert.Equal(2, result.Excluded["credentials"]);
             Assert.Equal(1, result.Excluded["dependencies-or-generated"]);
             Assert.Equal(1, result.Excluded["binary-or-generated"]);
@@ -96,5 +101,23 @@ public sealed class DeepRepositoryScanTests
         {
             root.Delete(recursive: true);
         }
+    }
+
+    [Fact]
+    public void MarkdownWithNormalFinishDoesNotRequireAFormattingMarker()
+    {
+        const string body = "The module uses a registry to route requests.";
+        Assert.Equal("# Module\n\n" + body, DeepRepositoryScan.ParseMarkdownReply(body, "Module", ChatFinishReason.Stop));
+        Assert.Throws<InvalidDataException>(() => DeepRepositoryScan.ParseMarkdownReply(body, "Module", null));
+        Assert.Throws<InvalidDataException>(() => DeepRepositoryScan.ParseMarkdownReply(body, "Module", ChatFinishReason.Length));
+        Assert.Throws<InvalidDataException>(() => DeepRepositoryScan.ParseMarkdownReply("# Heading", "Module", ChatFinishReason.Stop));
+    }
+
+    [Fact]
+    public void MarkdownUnwrapsAnOuterFenceAndRetainsTheInternalHeading()
+    {
+        const string body = "## Overview\n\nDetails.";
+        var response = $"```markdown\n{body}\n{DeepRepositoryScan.PageEndMarker}\n```";
+        Assert.Equal(body, DeepRepositoryScan.ParseMarkdownReply(response, "Module", null));
     }
 }

@@ -21,7 +21,8 @@ public sealed record DeepScanPlan(string Id, string Commit, string Source, strin
     string? CheckpointVersion = null, int ReusedModules = 0);
 public sealed record ScanEvidence(string Path, int StartLine, int EndLine, string Commit);
 public sealed record ScanBatchResult(string Module, string Page, ScanEvidence[] Reads, string[] Gaps, long Tokens,
-    string[]? CitedFiles = null, bool GapFollowUpAttempted = false, bool SkippedEmpty = false);
+    string[]? CitedFiles = null, bool GapFollowUpAttempted = false, bool SkippedEmpty = false,
+    bool SkippedBinary = false);
 public sealed record DeepScanProgress(string PlanId, string Commit, DateTime StartedAt,
     List<ScanBatchResult> Batches, DateTime? FinishedAt = null);
 
@@ -32,6 +33,7 @@ public sealed class DeepRepositoryScan(
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const string MissingDocument = "模型未生成有效文档";
     internal const string PageEndMarker = "<!-- END OF WIKI PAGE -->";
+    private const int ExcerptLength = 3_200;
     private static readonly HashSet<string> Generated = new(StringComparer.OrdinalIgnoreCase)
     {
         "node_modules", ".git", ".svn", ".hg", "bin", "obj", ".next", ".nuxt",
@@ -258,7 +260,7 @@ public sealed class DeepRepositoryScan(
                                  where catalog.BranchLanguageId == language.Id && !catalog.IsDeleted && !document.IsDeleted
                                  select catalog.Path).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
         savedPages.IntersectWith(progress.Batches.Select(item => item.Page));
-        savedPages.UnionWith(progress.Batches.Where(item => item.SkippedEmpty).Select(item => item.Page));
+        savedPages.UnionWith(progress.Batches.Where(item => item.SkippedEmpty || item.SkippedBinary).Select(item => item.Page));
         var pendingGaps = progress.Batches.Where(item => savedPages.Contains(item.Page) &&
             item.Gaps.Length > 0 && !item.GapFollowUpAttempted)
             .ToDictionary(item => item.Page, StringComparer.Ordinal);
@@ -316,9 +318,11 @@ public sealed class DeepRepositoryScan(
             var evidencePaths = batch.Concat(previous?.Reads.Select(read => read.Path) ?? [])
                 .Distinct(StringComparer.Ordinal);
             var emptyPaths = new HashSet<string>(StringComparer.Ordinal);
-            var excerpts = await ReadExcerptsAsync(workspace, evidencePaths, 3_200, batchToken, sourceCache, emptyPaths);
-            var missing = batch.Except(emptyPaths).Except(excerpts.Select(item => item.Evidence.Path), StringComparer.Ordinal).ToList();
+            var binaryPaths = new HashSet<string>(StringComparer.Ordinal);
+            var excerpts = await ReadExcerptsAsync(workspace, evidencePaths, ExcerptLength, batchToken, sourceCache, emptyPaths, binaryPaths);
+            var missing = batch.Except(emptyPaths).Except(binaryPaths).Except(excerpts.Select(item => item.Evidence.Path)).ToList();
             var skippedEmpty = batch.All(emptyPaths.Contains);
+            var skippedBinary = !skippedEmpty && batch.All(path => emptyPaths.Contains(path) || binaryPaths.Contains(path));
             var tokens = 0L;
             ModuleDocument? document = null;
             string[] unanswered = previous?.Gaps ?? module.Questions;
@@ -359,8 +363,15 @@ public sealed class DeepRepositoryScan(
                     var answer = await AskAsync(model, workspace, repositoryId, "wiki_scan_document",
                         instructions + "\n" + responseFormat, payload, 6_000, batchToken);
                     tokens += answer.Tokens;
+                    if (markdownReply)
+                    {
+                        var response = answer.Text.Trim();
+                        logger.LogInformation("Deep scan Markdown {Page}: finish={FinishReason}; literal final marker={FinalMarker}; starts with H1={LevelOne}; characters={Length}",
+                            page, answer.FinishReason, response.EndsWith("\n" + PageEndMarker, StringComparison.Ordinal),
+                            response.StartsWith("# ", StringComparison.Ordinal), response.Length);
+                    }
                     var revised = markdownReply
-                        ? new ModuleDocument(ParseMarkdownReply(answer.Text), unanswered)
+                        ? new ModuleDocument(ParseMarkdownReply(answer.Text, module.Title, answer.FinishReason), unanswered)
                         : ParseJson<ModuleDocument>(answer.Text);
                     if (string.IsNullOrWhiteSpace(revised.Markdown) || revised.UnansweredQuestions is null)
                         throw new InvalidDataException("模块模型输出缺少正文或缺口清单");
@@ -370,6 +381,8 @@ public sealed class DeepRepositoryScan(
                 }
                 catch (Exception ex) when (!batchToken.IsCancellationRequested)
                 {
+                    if (markdownReply && ex is InvalidDataException)
+                        logger.LogWarning("Deep scan Markdown {Page} was rejected: {Reason}", page, ex.Message);
                     markdownReply |= ex is JsonException or InvalidDataException;
                     logger.LogWarning("Deep scan batch {Page} attempt {Attempt} failed ({ErrorType})",
                         page, attempt + 1, ex.GetType().Name);
@@ -410,15 +423,15 @@ public sealed class DeepRepositoryScan(
                     doc.SourceFiles = JsonSerializer.Serialize(evidence.Select(item => item.Path), Json);
                     doc.UpdateTimestamp();
                 }
-                else if (!skippedEmpty)
+                else if (!skippedEmpty && !skippedBinary)
                 {
                     missing.Add(MissingDocument);
                 }
-                if (skippedEmpty) unanswered = [];
+                if (skippedEmpty || skippedBinary) unanswered = [];
                 progress.Batches.RemoveAll(item => item.Page == page);
                 progress.Batches.Add(new ScanBatchResult(module.Root, page, evidence,
                     missing.Concat(unanswered).Distinct().ToArray(), (previous?.Tokens ?? 0) + tokens, cited,
-                    GapFollowUpAttempted: previous is not null, SkippedEmpty: skippedEmpty));
+                    GapFollowUpAttempted: previous is not null, SkippedEmpty: skippedEmpty, SkippedBinary: skippedBinary));
                 language.DeepScanProgressJson = JsonSerializer.Serialize(progress, Json);
                 await context.SaveChangesAsync(batchToken);
             }
@@ -458,6 +471,7 @@ public sealed class DeepRepositoryScan(
     {
         var files = new List<string>();
         var excluded = new Dictionary<string, int>();
+        var buffer = new char[ExcerptLength];
         var filter = new RepositoryFileFilter(root);
         var queue = new Stack<string>();
         queue.Push(root);
@@ -472,10 +486,20 @@ public sealed class DeepRepositoryScan(
                     var isDirectory = entry is DirectoryInfo;
                     var relative = filter.GetRelativePath(entry.FullName);
                     var reason = Exclusion(filter, entry.Name, relative, isDirectory, entry.Attributes.HasFlag(FileAttributes.ReparsePoint));
+                    if (reason is null && !isDirectory)
+                    {
+                        try
+                        {
+                            using var reader = File.OpenText(entry.FullName);
+                            reason = ClassifyExcerpt(buffer.AsSpan(0, reader.ReadBlock(buffer)));
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            reason = "unreadable";
+                        }
+                    }
                     if (reason is not null) excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
                     else if (isDirectory) queue.Push(entry.FullName);
-                    else if (entry is FileInfo { Length: 0 })
-                        excluded["empty"] = excluded.GetValueOrDefault("empty") + 1;
                     else files.Add(relative);
                 }
             }
@@ -498,6 +522,7 @@ public sealed class DeepRepositoryScan(
         using var git = new LibGit2Sharp.Repository(workspace.GitObjectDirectory);
         var files = new List<string>();
         var excluded = new Dictionary<string, int>();
+        var buffer = new char[ExcerptLength];
         var rules = new List<GitIgnoreRule>();
         var filter = new RepositoryFileFilter(workspace.WorkingDirectory, rules);
         void Walk(Tree tree, string prefix)
@@ -516,10 +541,13 @@ public sealed class DeepRepositoryScan(
                 var path = prefix.Length == 0 ? entry.Name : prefix + "/" + entry.Name;
                 var directory = entry.TargetType == TreeEntryTargetType.Tree;
                 var reason = Exclusion(filter, entry.Name, path, directory, entry.Mode is Mode.SymbolicLink or Mode.GitLink);
+                if (reason is null && !directory && entry.Target is Blob file)
+                {
+                    using var reader = new StreamReader(file.GetContentStream());
+                    reason = ClassifyExcerpt(buffer.AsSpan(0, reader.ReadBlock(buffer)));
+                }
                 if (reason is not null) excluded[reason] = excluded.GetValueOrDefault(reason) + 1;
                 else if (directory) Walk((Tree)entry.Target, path);
-                else if (entry.Target is Blob { Size: 0 })
-                    excluded["empty"] = excluded.GetValueOrDefault("empty") + 1;
                 else files.Add(path);
             }
             rules.RemoveRange(inherited, rules.Count - inherited);
@@ -558,7 +586,7 @@ public sealed class DeepRepositoryScan(
 
     private static async Task<List<SourceExcerpt>> ReadExcerptsAsync(RepositoryWorkspace workspace,
         IEnumerable<string> paths, int maxChars, CancellationToken ct, IReadOnlyDictionary<string, SourceExcerpt>? cache = null,
-        ISet<string>? emptyPaths = null)
+        ISet<string>? emptyPaths = null, ISet<string>? binaryPaths = null)
     {
         var result = new List<SourceExcerpt>();
         using var git = workspace.GitObjectDirectory is null ? null : new LibGit2Sharp.Repository(workspace.GitObjectDirectory);
@@ -601,12 +629,13 @@ public sealed class DeepRepositoryScan(
                 using var source = reader;
                 var buffer = new char[maxChars];
                 var length = await reader.ReadBlockAsync(buffer.AsMemory(), ct);
-                if (length == 0)
+                var exclusion = ClassifyExcerpt(buffer.AsSpan(0, length));
+                if (exclusion is not null)
                 {
-                    emptyPaths?.Add(path);
+                    if (exclusion == "empty") emptyPaths?.Add(path);
+                    else binaryPaths?.Add(path);
                     continue;
                 }
-                if (buffer.AsSpan(0, length).Contains('\0')) continue;
                 var content = new string(buffer, 0, length);
                 result.Add(new SourceExcerpt(new ScanEvidence(path, 1, content.Count(ch => ch == '\n') +
                     (content.EndsWith('\n') ? 0 : 1), workspace.CommitId), content));
@@ -619,7 +648,18 @@ public sealed class DeepRepositoryScan(
         return result;
     }
 
-    private async Task<(string Text, long Tokens)> AskAsync(ResolvedAiModel model, RepositoryWorkspace workspace,
+    private static string? ClassifyExcerpt(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty) return "empty";
+        if (text.Contains('\0')) return "binary";
+        var controls = 0;
+        foreach (var character in text)
+            if (char.IsControl(character) && !char.IsWhiteSpace(character))
+                controls++;
+        return controls > text.Length / 8 ? "binary" : null;
+    }
+
+    private async Task<(string Text, long Tokens, ChatFinishReason? FinishReason)> AskAsync(ResolvedAiModel model, RepositoryWorkspace workspace,
         string repositoryId, string tag, string instructions, string input, int maxTokens, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -636,11 +676,14 @@ public sealed class DeepRepositoryScan(
         var session = await agent.CreateSessionAsync(token);
         var content = new StringBuilder();
         var usage = new AiUsageAccumulator();
+        ChatFinishReason? finishReason = null;
         ChatMessage[] messages = [new(ChatRole.System, instructions), new(ChatRole.User, input)];
         await foreach (var update in agent.RunStreamingAsync(messages, session, cancellationToken: token))
         {
             content.Append(update.Text);
             usage.Add(update);
+            if (update.RawRepresentation is ChatResponseUpdate { FinishReason: { } reason })
+                finishReason = reason;
         }
         var totals = usage.Snapshot;
         if (totals.HasUsage)
@@ -663,20 +706,43 @@ public sealed class DeepRepositoryScan(
                 logger.LogWarning(ex, "Could not record model usage for {Operation}", tag);
             }
         }
-        return (content.ToString(), totals.TotalTokens);
+        return (content.ToString(), totals.TotalTokens, finishReason);
     }
 
-    private static string ParseMarkdownReply(string content)
+    internal static string ParseMarkdownReply(string content, string title, ChatFinishReason? finishReason)
     {
-        var response = content.Trim();
-        if (!response.EndsWith("\n" + PageEndMarker, StringComparison.Ordinal))
-            throw new InvalidDataException("模型返回的 Markdown 缺少结束标记");
-        var markdown = response[..^PageEndMarker.Length].TrimEnd();
-        var headingEnd = markdown.IndexOf('\n');
-        if (!markdown.StartsWith("# ", StringComparison.Ordinal) || headingEnd < 0 ||
-            string.IsNullOrWhiteSpace(markdown[(headingEnd + 1)..]))
-            throw new InvalidDataException("模型返回的 Markdown 缺少标题或正文");
-        return markdown;
+        var markdown = content.Trim().TrimStart('\uFEFF').TrimStart();
+        var hasMarker = TryRemovePageMarker(ref markdown);
+        var firstLineEnd = markdown.IndexOf('\n');
+        if (firstLineEnd >= 0 &&
+            (markdown[..firstLineEnd].Trim().Equals("```markdown", StringComparison.OrdinalIgnoreCase) ||
+             markdown[..firstLineEnd].Trim().Equals("```md", StringComparison.OrdinalIgnoreCase)) &&
+            markdown.EndsWith("\n```", StringComparison.Ordinal))
+        {
+            markdown = markdown[(firstLineEnd + 1)..^4].Trim();
+            hasMarker |= TryRemovePageMarker(ref markdown);
+        }
+        if (finishReason is not null && finishReason != ChatFinishReason.Stop)
+            throw new InvalidDataException("模型未正常结束 Markdown 输出");
+        if (!hasMarker && finishReason != ChatFinishReason.Stop)
+            throw new InvalidDataException("无法确认 Markdown 已输出完整：无结束标记或正常结束信号");
+        if (string.IsNullOrWhiteSpace(markdown) || markdown.StartsWith('{') || markdown.StartsWith("```", StringComparison.Ordinal))
+            throw new InvalidDataException("模型没有返回可用的 Markdown 正文");
+        if (markdown.StartsWith('#'))
+        {
+            if (!markdown.Contains('\n'))
+                throw new InvalidDataException("模型只返回了 Markdown 标题");
+            return markdown;
+        }
+        return $"# {title}\n\n{markdown}";
+    }
+
+    private static bool TryRemovePageMarker(ref string markdown)
+    {
+        if (!markdown.EndsWith(PageEndMarker, StringComparison.OrdinalIgnoreCase))
+            return false;
+        markdown = markdown[..^PageEndMarker.Length].TrimEnd();
+        return true;
     }
 
     private static T ParseJson<T>(string content)

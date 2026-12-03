@@ -144,14 +144,18 @@ public sealed class ScanModuleCheckpointTests
             var emptyModule = new ScanModule("empty", "Empty", ["empty.txt"], ["empty.txt"], ["entry?"], [], []);
             File.WriteAllText(Path.Combine(root.FullName, "empty.txt"), "");
             var emptyPage = "scan-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("empty")))[..16].ToLowerInvariant() + "/1";
-            var legacyPlan = plan with { Modules = [.. plan.Modules, emptyModule] };
+            var binaryModule = new ScanModule("binary", "Binary", ["resource.qm"], ["resource.qm"], ["entry?"], [], []);
+            File.WriteAllBytes(Path.Combine(root.FullName, "resource.qm"), [1, 0, 2]);
+            var binaryPage = "scan-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("binary")))[..16].ToLowerInvariant() + "/1";
+            var legacyPlan = plan with { Modules = [.. plan.Modules, emptyModule, binaryModule] };
             var savedAlpha = await context.DocFiles.FindAsync(alphaId);
             var savedContent = savedAlpha!.Content;
             betaCatalog.DocFileId = null;
             const string missing = "模型未生成有效文档";
             progress.Batches.Clear();
             progress.Batches.AddRange([alpha with { Gaps = ["keep this draft"] }, beta with { Gaps = [missing] },
-                new ScanBatchResult("empty", emptyPage, [], [missing], 0)]);
+                new ScanBatchResult("empty", emptyPage, [], [missing], 0),
+                new ScanBatchResult("binary", binaryPage, [], [missing], 0)]);
             language.DeepScanProgressJson = JsonSerializer.Serialize(progress, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             await context.SaveChangesAsync();
             generationCalls.Clear();
@@ -164,6 +168,7 @@ public sealed class ScanModuleCheckpointTests
             var resumed = DeepRepositoryScan.ReadProgress(language.DeepScanProgressJson)!;
             Assert.NotNull(resumed.FinishedAt);
             Assert.True(resumed.Batches.Single(batch => batch.Page == emptyPage).SkippedEmpty);
+            Assert.True(resumed.Batches.Single(batch => batch.Page == binaryPage).SkippedBinary);
             Assert.NotNull(betaCatalog.DocFileId);
             var recoveredBeta = await context.DocFiles.FindAsync(betaCatalog.DocFileId);
             Assert.Contains("# Recovered page", recoveredBeta!.Content);
