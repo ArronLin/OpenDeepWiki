@@ -36,7 +36,7 @@ public sealed class DeepRepositoryScan(
     private const int ExcerptLength = 3_200;
     private static readonly HashSet<string> Generated = new(StringComparer.OrdinalIgnoreCase)
     {
-        "node_modules", ".git", ".svn", ".hg", "bin", "obj", ".next", ".nuxt",
+        "node_modules", ".git", ".svn", ".hg", ".codegraph", "bin", "obj", ".next", ".nuxt",
         "__pycache__", ".cache", ".venv", "coverage", "dist", "target"
     };
 

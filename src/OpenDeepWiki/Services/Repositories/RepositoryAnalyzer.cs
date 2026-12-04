@@ -90,35 +90,9 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
         if (sourceInfo.SourceType == RepositorySourceType.LocalDirectory &&
             TryResolveLocalGitSource(sourceInfo.Location, out var localGitSource, out exactFailureReason))
         {
-            if (localGitSource.AccessMode == LocalGitAccessMode.LibGit2)
-            {
-                using (var localRepository = new GitRepository(localGitSource.RepositoryPath))
-                {
-                    var commitId = await Task.Run(() =>
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                        return ResolveLocalSourceBranchTip(localRepository, branchName)?.Sha;
-                    }, cancellationToken);
-
-                    if (!string.IsNullOrWhiteSpace(commitId))
-                    {
-                        return commitId;
-                    }
-
-                    if (!TryResolveLocalSourceMatchingRemoteRefTip(localRepository, branchName, out _))
-                    {
-                        return null;
-                    }
-                }
-
-                return (await GetGitCliBranchHeadCommitAsync(
-                    localGitSource.RepositoryPath,
-                    branchName,
-                    cancellationToken))?.CommitId;
-            }
-
-            return (await GetGitCliBranchHeadCommitAsync(localGitSource.RepositoryPath, branchName, cancellationToken))?.CommitId;
+            cancellationToken.ThrowIfCancellationRequested();
+            using var local = new GitRepository(localGitSource);
+            return ResolveLocalBranch(local, branchName)?.CommitId;
         }
 
         if (sourceInfo.SourceType == RepositorySourceType.LocalDirectory)
@@ -476,174 +450,35 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
         CopyDirectory(workspace.SourceLocation, workspace.WorkingDirectory);
     }
 
-    private async Task PrepareLocalGitWorkspaceAsync(
-        RepositoryWorkspace workspace,
-        LocalGitSource localGitSource,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (string.IsNullOrWhiteSpace(localGitSource.RepositoryPath) || !Directory.Exists(localGitSource.RepositoryPath))
+    private Task PrepareLocalGitWorkspaceAsync(
+        RepositoryWorkspace workspace, string sourcePath, CancellationToken cancellationToken) =>
+        Task.Run(() =>
         {
-            throw new DirectoryNotFoundException($"Local git source not found: {localGitSource.RepositoryPath}");
-        }
+            using var source = new GitRepository(sourcePath);
+            var target = ResolveLocalBranch(source, workspace.BranchName)
+                ?? throw new InvalidOperationException(
+                    $"Branch '{workspace.BranchName}' not found in local git source: {sourcePath}");
 
-        _logger.LogInformation(
-            "Preparing local git workspace from target branch. SourcePath: {SourcePath}, Branch: {Branch}, TargetPath: {Path}, AccessMode: {AccessMode}",
-            localGitSource.RepositoryPath, workspace.BranchName, workspace.WorkingDirectory, localGitSource.AccessMode);
-
-        if (localGitSource.AccessMode == LocalGitAccessMode.GitCli)
-        {
-            await PrepareLocalGitWorkspaceWithCliAsync(workspace, localGitSource.RepositoryPath, cancellationToken);
-            return;
-        }
-
-        Commit? targetTip;
-        using (var sourceRepository = new GitRepository(localGitSource.RepositoryPath))
-        {
-            targetTip = ResolveLocalSourceBranchTip(sourceRepository, workspace.BranchName);
-            if (targetTip is null &&
-                TryResolveLocalSourceMatchingRemoteRefTip(sourceRepository, workspace.BranchName, out var matchingRemoteTip))
+            if (!IsValidWorkspaceForSource(workspace.WorkingDirectory, sourcePath, out var reason))
             {
-                _logger.LogInformation(
-                    "Local git source branch only exists as a matching remote ref; routing workspace preparation through git CLI. SourcePath: {SourcePath}, Branch: {Branch}, SourceRef: {SourceRef}, Commit: {CommitId}",
-                    localGitSource.RepositoryPath,
-                    workspace.BranchName,
-                    $"refs/remotes/{workspace.BranchName}",
-                    matchingRemoteTip.Sha);
-
-                await PrepareLocalGitWorkspaceWithCliAsync(workspace, localGitSource.RepositoryPath, cancellationToken);
-                return;
-            }
-        }
-
-        if (targetTip is null)
-        {
-            throw new InvalidOperationException(
-                $"Branch '{workspace.BranchName}' not found in local git source: {localGitSource.RepositoryPath}");
-        }
-
-        _logger.LogInformation(
-            "Resolved local git source branch. SourcePath: {SourcePath}, Branch: {Branch}, Commit: {CommitId}",
-            localGitSource.RepositoryPath, workspace.BranchName, targetTip.Sha);
-
-        var originalGitUrl = workspace.GitUrl;
-        workspace.GitUrl = localGitSource.RepositoryPath;
-
-        try
-        {
-            if (IsValidWorkspaceForSource(workspace.WorkingDirectory, localGitSource.RepositoryPath, out var workspaceReason))
-            {
-                await PullRepositoryAsync(workspace, credentials: null, cancellationToken);
-            }
-            else
-            {
-                _logger.LogWarning(
-                    "Existing local git workspace is missing, invalid, or points at a different source; recloning. SourcePath: {SourcePath}, Branch: {Branch}, TargetPath: {Path}, Reason: {Reason}",
-                    localGitSource.RepositoryPath, workspace.BranchName, workspace.WorkingDirectory, workspaceReason);
-
-                DeleteWorkspaceDirectoryWithinRepositoryRoot(workspace.WorkingDirectory, localGitSource.RepositoryPath);
-                await CloneRepositoryAsync(workspace, credentials: null, cancellationToken);
+                _logger.LogDebug("Initializing local workspace: {Reason}", reason);
+                DeleteWorkspaceDirectoryWithinRepositoryRoot(workspace.WorkingDirectory, sourcePath);
+                GitRepository.Init(workspace.WorkingDirectory);
+                using var initialized = new GitRepository(workspace.WorkingDirectory);
+                initialized.Network.Remotes.Add("origin", sourcePath);
             }
 
+            // A local source may only have a remote-tracking ref. Fetch the exact
+            // ref into our own workspace, never check out or reset the user's tree.
+            using var checkout = new GitRepository(workspace.WorkingDirectory);
+            var refSpec = $"+{target.Reference}:refs/remotes/origin/{workspace.BranchName}";
+            Commands.Fetch(checkout, "origin", [refSpec], new FetchOptions(), null);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (checkout.Branches[$"origin/{workspace.BranchName}"]?.Tip?.Sha != target.CommitId)
+                throw new InvalidOperationException("Local branch changed while preparing the workspace.");
+            CheckoutRemoteBranchHard(checkout, workspace.BranchName);
             workspace.LocalDirectoryImportModeUsed = LocalDirectoryImportMode.Copy;
-        }
-        finally
-        {
-            workspace.GitUrl = originalGitUrl;
-        }
-    }
-
-    private async Task PrepareLocalGitWorkspaceWithCliAsync(
-        RepositoryWorkspace workspace,
-        string sourcePath,
-        CancellationToken cancellationToken)
-    {
-        var sourceSafeDirectories = BuildGitCliSafeDirectories(sourcePath);
-        var workspaceSafeDirectories = BuildGitCliSafeDirectories(workspace.WorkingDirectory, sourcePath);
-        var sourceUploadPackArgument = BuildGitCliUploadPackArgument(sourceSafeDirectories);
-
-        var targetBranch = await GetGitCliBranchHeadCommitAsync(
-                sourcePath,
-                workspace.BranchName,
-                cancellationToken,
-                sourceSafeDirectories)
-            ?? throw new InvalidOperationException(
-                $"Branch '{workspace.BranchName}' not found in local git source: {sourcePath}");
-
-        _logger.LogInformation(
-            "Resolved local git source branch via git CLI. SourcePath: {SourcePath}, Branch: {Branch}, SourceRef: {SourceRef}, FetchRefSpec: {FetchRefSpec}, Commit: {CommitId}",
-            sourcePath, workspace.BranchName, targetBranch.SourceRef, targetBranch.FetchRefSpec, targetBranch.CommitId);
-
-        if (await IsValidGitCliWorkspaceForSourceAsync(
-                workspace.WorkingDirectory,
-                sourcePath,
-                workspaceSafeDirectories,
-                cancellationToken))
-        {
-            await FetchGitCliBranchAsync(
-                workspace.WorkingDirectory,
-                sourceUploadPackArgument,
-                targetBranch,
-                workspaceSafeDirectories,
-                cancellationToken);
-        }
-        else
-        {
-            var reason = await GetGitCliWorkspaceInvalidReasonAsync(
-                workspace.WorkingDirectory,
-                sourcePath,
-                workspaceSafeDirectories,
-                cancellationToken);
-            _logger.LogWarning(
-                "Existing local git workspace is missing, invalid, or points at a different source; recloning. SourcePath: {SourcePath}, Branch: {Branch}, TargetPath: {Path}, Reason: {Reason}",
-                sourcePath, workspace.BranchName, workspace.WorkingDirectory, reason);
-
-            DeleteWorkspaceDirectoryWithinRepositoryRoot(workspace.WorkingDirectory, sourcePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(workspace.WorkingDirectory)!);
-            await RunGitCliAsync(
-                Directory.GetCurrentDirectory(),
-                [
-                    "clone",
-                    "--no-local",
-                    sourceUploadPackArgument,
-                    "--no-checkout",
-                    sourcePath,
-                    workspace.WorkingDirectory
-                ],
-                cancellationToken,
-                throwOnError: true,
-                safeDirectories: BuildGitCliSafeDirectories(sourcePath, workspace.WorkingDirectory));
-        }
-
-        workspaceSafeDirectories = BuildGitCliSafeDirectories(workspace.WorkingDirectory, sourcePath);
-        await FetchGitCliBranchAsync(
-            workspace.WorkingDirectory,
-            sourceUploadPackArgument,
-            targetBranch,
-            workspaceSafeDirectories,
-            cancellationToken);
-        await EnsureGitCliWorkspaceHasCommitAsync(
-            workspace.WorkingDirectory,
-            targetBranch.CommitId,
-            workspaceSafeDirectories,
-            cancellationToken,
-            targetBranch.FetchRefSpec);
-        await RunGitCliAsync(
-            workspace.WorkingDirectory,
-            ["checkout", "-B", workspace.BranchName, targetBranch.CommitId],
-            cancellationToken,
-            throwOnError: true,
-            safeDirectories: workspaceSafeDirectories);
-        await RunGitCliAsync(
-            workspace.WorkingDirectory,
-            ["reset", "--hard", targetBranch.CommitId],
-            cancellationToken,
-            throwOnError: true,
-            safeDirectories: workspaceSafeDirectories);
-
-        workspace.LocalDirectoryImportModeUsed = LocalDirectoryImportMode.Copy;
-    }
+        }, cancellationToken);
 
     private void CopyDirectory(string sourceDirectory, string destinationDirectory)
     {
@@ -652,6 +487,9 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
 
         foreach (var directory in sourceInfo.GetDirectories())
         {
+            // Administrative data and local indexes are not part of the source snapshot.
+            if (directory.Name is ".svn" or ".git" or ".hg" or ".codegraph")
+                continue;
             if (IsSymbolicLink(directory))
             {
                 _logger.LogWarning(
@@ -675,6 +513,7 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
 
         foreach (var file in sourceInfo.GetFiles())
         {
+            if (file.Name == ".git") continue; // Nested worktree pointer
             if (IsBrokenSymbolicLink(file))
             {
                 _logger.LogWarning(
@@ -719,75 +558,42 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
                fileSystemInfo.Attributes.HasFlag(FileAttributes.ReparsePoint);
     }
 
-    private bool TryResolveLocalGitSource(
-        string path,
-        out LocalGitSource localGitSource,
-        out string failureReason)
+    private static bool TryResolveLocalGitSource(
+        string path, out string sourcePath, out string failureReason)
     {
-        localGitSource = default;
-
-        if (TryOpenExactGitWorkdir(path, out var repository, out failureReason))
+        sourcePath = path;
+        // Never discover a parent repository or launch an external Git process.
+        // Linked worktrees use a .git file instead of a directory.
+        var marker = Path.Combine(path, ".git");
+        if (!Directory.Exists(marker) && !File.Exists(marker))
         {
-            repository.Dispose();
-            localGitSource = new LocalGitSource(path, LocalGitAccessMode.LibGit2);
-            _logger.LogInformation(
-                "Decoded local source path is an exact Git workdir. SourcePath: {SourcePath}, AccessMode: {AccessMode}",
-                path, localGitSource.AccessMode);
-            return true;
-        }
-
-        if (TryResolveGitCliExactWorkdir(path, out var cliTopLevel, out var cliFailureReason))
-        {
-            localGitSource = new LocalGitSource(path, LocalGitAccessMode.GitCli);
-            failureReason = $"LibGit2 exact workdir failed: {failureReason}; git CLI exact workdir succeeded: {cliTopLevel}";
-            _logger.LogWarning(
-                "Decoded local source path is an exact Git workdir via git CLI fallback. SourcePath: {SourcePath}, TopLevel: {TopLevel}, LibGit2Reason: {LibGit2Reason}",
-                path, cliTopLevel, failureReason);
-            return true;
-        }
-
-        failureReason = $"LibGit2 exact workdir failed: {failureReason}; git CLI exact workdir failed: {cliFailureReason}";
-        return false;
-    }
-
-    private static Commit? ResolveLocalSourceBranchTip(GitRepository repository, string branchName)
-    {
-        var localBranch = repository.Branches[branchName];
-        if (localBranch is { IsRemote: false })
-        {
-            return localBranch.Tip;
-        }
-
-        var originBranch = repository.Branches[$"origin/{branchName}"];
-        return originBranch?.Tip;
-    }
-
-    private static bool TryResolveLocalSourceMatchingRemoteRefTip(
-        GitRepository repository,
-        string branchName,
-        out Commit commit)
-    {
-        commit = null!;
-        var branch = repository.Branches[branchName];
-        if (branch is { IsRemote: true } &&
-            string.Equals(
-                branch.CanonicalName,
-                $"refs/remotes/{branchName}",
-                StringComparison.Ordinal))
-        {
-            commit = branch.Tip;
-            return true;
-        }
-
-        var reference = repository.Refs[$"refs/remotes/{branchName}"];
-        var directReference = reference?.ResolveToDirectReference();
-        if (directReference?.Target is not Commit targetCommit)
-        {
+            failureReason = "no Git metadata at the selected root";
             return false;
         }
+        if (!TryOpenExactGitWorkdir(path, out var repository, out failureReason))
+            return false;
 
-        commit = targetCommit;
+        using (repository)
+        {
+            if (repository.Info.IsHeadUnborn && !repository.Branches.Any(b => b.Tip != null))
+            {
+                failureReason = "local repository has no commits";
+                return false;
+            }
+        }
         return true;
+    }
+
+    private static (string Reference, string CommitId)? ResolveLocalBranch(
+        GitRepository repository, string branchName)
+    {
+        foreach (var prefix in new[] { "refs/heads/", "refs/remotes/origin/", "refs/remotes/" })
+        {
+            var name = prefix + branchName;
+            if (repository.Refs[name]?.ResolveToDirectReference().Target is Commit tip)
+                return (name, tip.Sha);
+        }
+        return null;
     }
 
     private static bool IsValidWorkspaceForSource(string workspacePath, string sourcePath, out string reason)
@@ -855,453 +661,6 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
         }
     }
 
-    private bool TryResolveGitCliExactWorkdir(string path, out string topLevel, out string reason)
-    {
-        topLevel = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            reason = $"path does not exist or is not a directory: {path}";
-            return false;
-        }
-
-        var result = RunGitCli(
-            path,
-            ["rev-parse", "--show-toplevel"],
-            BuildGitCliSafeDirectories(path));
-        if (result.ExitCode != 0)
-        {
-            reason = $"git rev-parse --show-toplevel failed with exit {result.ExitCode}: {result.Error}";
-            return false;
-        }
-
-        topLevel = result.Output.Trim();
-        if (!LocalPathEquals(topLevel, path))
-        {
-            reason = $"git CLI workdir root '{topLevel}' does not equal requested path '{path}'";
-            return false;
-        }
-
-        reason = "exact Git workdir via git CLI";
-        return true;
-    }
-
-    private async Task<GitCliBranchHead?> GetGitCliBranchHeadCommitAsync(
-        string sourcePath,
-        string branchName,
-        CancellationToken cancellationToken,
-        IReadOnlyList<string>? safeDirectories = null)
-    {
-        safeDirectories ??= BuildGitCliSafeDirectories(sourcePath);
-
-        var localResult = await RunGitCliAsync(
-            sourcePath,
-            ["rev-parse", "--verify", $"refs/heads/{branchName}^{{commit}}"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (localResult.ExitCode == 0)
-        {
-            return new GitCliBranchHead(
-                localResult.Output.Trim(),
-                $"refs/heads/{branchName}",
-                $"+refs/heads/{branchName}:refs/remotes/origin/{branchName}");
-        }
-
-        var remoteResult = await RunGitCliAsync(
-            sourcePath,
-            ["rev-parse", "--verify", $"refs/remotes/origin/{branchName}^{{commit}}"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (remoteResult.ExitCode == 0)
-        {
-            return new GitCliBranchHead(
-                remoteResult.Output.Trim(),
-                $"refs/remotes/origin/{branchName}",
-                $"+refs/remotes/origin/{branchName}:refs/remotes/origin/{branchName}");
-        }
-
-        var matchingRemoteResult = await RunGitCliAsync(
-            sourcePath,
-            ["rev-parse", "--verify", $"refs/remotes/{branchName}^{{commit}}"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (matchingRemoteResult.ExitCode == 0)
-        {
-            return new GitCliBranchHead(
-                matchingRemoteResult.Output.Trim(),
-                $"refs/remotes/{branchName}",
-                $"+refs/remotes/{branchName}:refs/remotes/origin/{branchName}");
-        }
-
-        _logger.LogWarning(
-            "Unable to resolve local git source branch via git CLI. SourcePath: {SourcePath}, Branch: {Branch}, LocalError: {LocalError}, OriginRemoteError: {OriginRemoteError}, MatchingRemoteError: {MatchingRemoteError}",
-            sourcePath, branchName, localResult.Error, remoteResult.Error, matchingRemoteResult.Error);
-        return null;
-    }
-
-    private async Task FetchGitCliBranchAsync(
-        string workspacePath,
-        string sourceUploadPackArgument,
-        GitCliBranchHead targetBranch,
-        IReadOnlyList<string> safeDirectories,
-        CancellationToken cancellationToken)
-    {
-        await RunGitCliAsync(
-            workspacePath,
-            ["fetch", sourceUploadPackArgument, "origin", targetBranch.FetchRefSpec],
-            cancellationToken,
-            throwOnError: true,
-            safeDirectories: safeDirectories);
-    }
-
-    private async Task EnsureGitCliWorkspaceHasCommitAsync(
-        string workspacePath,
-        string targetCommit,
-        IReadOnlyList<string> safeDirectories,
-        CancellationToken cancellationToken,
-        string fetchRefSpec)
-    {
-        var result = await RunGitCliAsync(
-            workspacePath,
-            ["cat-file", "-t", targetCommit],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (result.ExitCode == 0 &&
-            string.Equals(result.Output.Trim(), "commit", StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        var showRef = await RunGitCliAsync(
-            workspacePath,
-            ["show-ref"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-
-        throw new InvalidOperationException(
-            $"Fetched local git source ref but target commit is not available in workspace. " +
-            $"Workspace: {workspacePath}, Commit: {targetCommit}, FetchRefSpec: {fetchRefSpec}, " +
-            $"CatFileExitCode: {result.ExitCode}, CatFileOutput: {result.Output}, CatFileError: {result.Error}, " +
-            $"ShowRef: {showRef.Output}");
-    }
-
-    private async Task<bool> IsValidGitCliWorkspaceForSourceAsync(
-        string workspacePath,
-        string sourcePath,
-        IReadOnlyList<string> safeDirectories,
-        CancellationToken cancellationToken)
-    {
-        return string.Equals(
-            await GetGitCliWorkspaceInvalidReasonAsync(workspacePath, sourcePath, safeDirectories, cancellationToken),
-            "workspace is an exact Git workdir and origin matches source",
-            StringComparison.Ordinal);
-    }
-
-    private async Task<string> GetGitCliWorkspaceInvalidReasonAsync(
-        string workspacePath,
-        string sourcePath,
-        IReadOnlyList<string> safeDirectories,
-        CancellationToken cancellationToken)
-    {
-        if (!Directory.Exists(workspacePath))
-        {
-            return $"workspace path does not exist: {workspacePath}";
-        }
-
-        var topLevelResult = await RunGitCliAsync(
-            workspacePath,
-            ["rev-parse", "--show-toplevel"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (topLevelResult.ExitCode != 0)
-        {
-            return $"git rev-parse --show-toplevel failed with exit {topLevelResult.ExitCode}: {topLevelResult.Error}";
-        }
-
-        var topLevel = topLevelResult.Output.Trim();
-        if (!LocalPathEquals(topLevel, workspacePath))
-        {
-            return $"workspace Git root '{topLevel}' does not equal target path '{workspacePath}'";
-        }
-
-        var originResult = await RunGitCliAsync(
-            workspacePath,
-            ["remote", "get-url", "origin"],
-            cancellationToken,
-            throwOnError: false,
-            safeDirectories: safeDirectories);
-        if (originResult.ExitCode != 0)
-        {
-            return $"git remote get-url origin failed with exit {originResult.ExitCode}: {originResult.Error}";
-        }
-
-        var originUrl = originResult.Output.Trim();
-        if (!LocalPathEquals(originUrl, sourcePath))
-        {
-            return $"workspace origin '{originUrl}' does not match source '{sourcePath}'";
-        }
-
-        return "workspace is an exact Git workdir and origin matches source";
-    }
-
-    private GitCliResult RunGitCli(
-        string workingDirectory,
-        IReadOnlyList<string> arguments,
-        IReadOnlyList<string>? safeDirectories = null)
-    {
-        safeDirectories ??= [];
-        LogGitCliCommand(workingDirectory, arguments, safeDirectories);
-
-        try
-        {
-            using var process = StartGitCli(workingDirectory, arguments, safeDirectories);
-            if (process == null)
-            {
-                return new GitCliResult(-1, string.Empty, "Failed to start git process");
-            }
-
-            var output = process.StandardOutput.ReadToEnd();
-            var error = process.StandardError.ReadToEnd();
-            process.WaitForExit();
-            return new GitCliResult(process.ExitCode, output.Trim(), error.Trim());
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or FileNotFoundException)
-        {
-            return new GitCliResult(-1, string.Empty, ex.Message);
-        }
-    }
-
-    private async Task<GitCliResult> RunGitCliAsync(
-        string workingDirectory,
-        IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken,
-        bool throwOnError,
-        IReadOnlyList<string>? safeDirectories = null)
-    {
-        safeDirectories ??= [];
-        LogGitCliCommand(workingDirectory, arguments, safeDirectories);
-
-        using var process = StartGitCli(workingDirectory, arguments, safeDirectories);
-        if (process == null)
-        {
-            throw new InvalidOperationException("Failed to start git process");
-        }
-
-        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        var result = new GitCliResult(
-            process.ExitCode,
-            (await outputTask).Trim(),
-            (await errorTask).Trim());
-
-        if (throwOnError && result.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"git {string.Join(' ', arguments)} failed in {workingDirectory} with exit {result.ExitCode}: {result.Error}");
-        }
-
-        return result;
-    }
-
-    private void LogGitCliCommand(
-        string workingDirectory,
-        IReadOnlyList<string> arguments,
-        IReadOnlyList<string> safeDirectories)
-    {
-        _logger.LogInformation(
-            "Running git command. WorkingDirectory: {WorkingDirectory}, Arguments: {Arguments}, FullArguments: {FullArguments}, SafeDirectories: {SafeDirectories}",
-            workingDirectory,
-            string.Join(' ', arguments),
-            string.Join(' ', BuildGitCliProcessArguments(arguments, safeDirectories).Select(QuoteGitCliArgumentForLog)),
-            string.Join(", ", safeDirectories));
-    }
-
-    private static Process? StartGitCli(
-        string workingDirectory,
-        IReadOnlyList<string> arguments,
-        IReadOnlyList<string> safeDirectories)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "git",
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-
-        foreach (var argument in BuildGitCliProcessArguments(arguments, safeDirectories))
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        return Process.Start(startInfo);
-    }
-
-    private static IEnumerable<string> BuildGitCliProcessArguments(
-        IReadOnlyList<string> arguments,
-        IReadOnlyList<string> safeDirectories)
-    {
-        foreach (var safeDirectory in safeDirectories.Where(path => !string.IsNullOrWhiteSpace(path)))
-        {
-            yield return "-c";
-            yield return $"safe.directory={safeDirectory}";
-        }
-
-        foreach (var argument in arguments)
-        {
-            yield return argument;
-        }
-    }
-
-    private static string BuildGitCliUploadPackArgument(IReadOnlyList<string> safeDirectories)
-    {
-        var uploadPackArguments = new List<string> { "git" };
-        foreach (var safeDirectory in safeDirectories.Where(path => !string.IsNullOrWhiteSpace(path)))
-        {
-            uploadPackArguments.Add("-c");
-            uploadPackArguments.Add($"safe.directory={safeDirectory}");
-        }
-
-        uploadPackArguments.Add("upload-pack");
-        return $"--upload-pack={string.Join(' ', uploadPackArguments.Select(QuoteGitCliArgumentForShell))}";
-    }
-
-    private static string QuoteGitCliArgumentForLog(string argument)
-    {
-        return argument.Any(char.IsWhiteSpace)
-            ? $"\"{argument.Replace("\"", "\\\"", StringComparison.Ordinal)}\""
-            : argument;
-    }
-
-    private static string QuoteGitCliArgumentForShell(string argument)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return argument.Any(char.IsWhiteSpace)
-                ? $"\"{argument.Replace("\"", "\\\"", StringComparison.Ordinal)}\""
-                : argument;
-        }
-
-        return argument.Contains('\'', StringComparison.Ordinal) || argument.Any(char.IsWhiteSpace)
-            ? $"'{argument.Replace("'", "'\"'\"'", StringComparison.Ordinal)}'"
-            : argument;
-    }
-
-    private static IReadOnlyList<string> BuildGitCliSafeDirectories(params string[] paths)
-    {
-        var safeDirectories = new List<string>();
-        var seen = new HashSet<string>(GetPathComparison() == StringComparison.OrdinalIgnoreCase
-            ? StringComparer.OrdinalIgnoreCase
-            : StringComparer.Ordinal);
-
-        foreach (var path in paths)
-        {
-            AddSafeDirectory(safeDirectories, seen, path);
-
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                continue;
-            }
-
-            var normalizedPath = NormalizeLocalPath(path);
-            var gitPath = Path.Combine(normalizedPath, ".git");
-            if (File.Exists(gitPath) || Directory.Exists(gitPath))
-            {
-                AddSafeDirectory(safeDirectories, seen, gitPath);
-            }
-
-            if (TryResolveGitDirPointer(gitPath, normalizedPath, out var gitDir))
-            {
-                AddSafeDirectory(safeDirectories, seen, gitDir);
-
-                if (TryResolveGitCommonDir(gitDir, out var commonGitDir))
-                {
-                    AddSafeDirectory(safeDirectories, seen, commonGitDir);
-                }
-            }
-        }
-
-        return safeDirectories;
-    }
-
-    private static void AddSafeDirectory(
-        List<string> safeDirectories,
-        HashSet<string> seen,
-        string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        var normalizedPath = NormalizeLocalPath(path);
-        if (seen.Add(normalizedPath))
-        {
-            safeDirectories.Add(normalizedPath);
-        }
-    }
-
-    private static bool TryResolveGitDirPointer(
-        string gitPath,
-        string worktreePath,
-        out string gitDir)
-    {
-        gitDir = string.Empty;
-
-        if (!File.Exists(gitPath))
-        {
-            return false;
-        }
-
-        var firstLine = File.ReadLines(gitPath).FirstOrDefault();
-        if (firstLine == null ||
-            !firstLine.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var value = firstLine["gitdir:".Length..].Trim();
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return false;
-        }
-
-        gitDir = Path.IsPathRooted(value)
-            ? NormalizeLocalPath(value)
-            : NormalizeLocalPath(Path.Combine(worktreePath, value));
-        return true;
-    }
-
-    private static bool TryResolveGitCommonDir(string gitDir, out string commonGitDir)
-    {
-        commonGitDir = string.Empty;
-        var commonDirPath = Path.Combine(gitDir, "commondir");
-        if (!File.Exists(commonDirPath))
-        {
-            return false;
-        }
-
-        var value = File.ReadLines(commonDirPath).FirstOrDefault()?.Trim();
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return false;
-        }
-
-        commonGitDir = Path.IsPathRooted(value)
-            ? NormalizeLocalPath(value)
-            : NormalizeLocalPath(Path.Combine(gitDir, value));
-        return true;
-    }
-
     private void DeleteWorkspaceDirectoryWithinRepositoryRoot(string workspacePath, string sourcePath)
     {
         if (!Directory.Exists(workspacePath))
@@ -1363,18 +722,6 @@ public class RepositoryAnalyzer : IRepositoryAnalyzer
         return OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
-    }
-
-    private readonly record struct LocalGitSource(string RepositoryPath, LocalGitAccessMode AccessMode);
-
-    private readonly record struct GitCliBranchHead(string CommitId, string SourceRef, string FetchRefSpec);
-
-    private readonly record struct GitCliResult(int ExitCode, string Output, string Error);
-
-    private enum LocalGitAccessMode
-    {
-        LibGit2,
-        GitCli
     }
 
     internal static async Task<string> ComputeDirectorySnapshotIdAsync(string directoryPath, CancellationToken ct)

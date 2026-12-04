@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Reflection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OpenDeepWiki.Entities;
@@ -75,6 +74,37 @@ public class RepositoryAnalyzerSourceTests
 
         File.WriteAllText(Path.Combine(sourceRoot, "src", "index.ts"), "console.log('source updated');");
         Assert.Equal("console.log('copy mode');", File.ReadAllText(workspaceFile));
+    }
+
+    [Fact]
+    public async Task SvnCheckoutUsesStableLocalSnapshotWithoutAdministrativeFiles()
+    {
+        var root = CreateTempDirectory();
+        var source = CreateTempDirectory();
+        var analyzer = CreateAnalyzer(root, new RepositoryAnalyzerOptions
+        {
+            RepositoriesDirectory = root, AllowedLocalPathRoots = [source],
+            LocalDirectoryImportMode = LocalDirectoryImportMode.Copy
+        });
+        var repo = new Repository
+        {
+            Id = Guid.NewGuid().ToString(), OwnerUserId = Guid.NewGuid().ToString(),
+            OrgName = "local", RepoName = "svn", GitUrl = RepositorySource.EncodeLocalDirectoryPath(source)
+        };
+        File.WriteAllText(Path.Combine(source, "main.cpp"), "int main() {}");
+        foreach (var dir in new[] { ".svn", ".codegraph", "sub/.svn" })
+        {
+            Directory.CreateDirectory(Path.Combine(source, dir));
+            File.WriteAllText(Path.Combine(source, dir, "state"), "metadata");
+        }
+
+        var workspace = await analyzer.PrepareWorkspaceAsync(repo, "master");
+        Assert.Equal("main.cpp", Path.GetFileName(Assert.Single(
+            Directory.GetFiles(workspace.WorkingDirectory, "*", SearchOption.AllDirectories))));
+        Assert.Equal(64, workspace.CommitId.Length);
+        File.WriteAllText(Path.Combine(source, ".svn", "state"), "updated metadata");
+        Assert.Equal(workspace.CommitId, (await analyzer.PrepareWorkspaceAsync(repo, "master")).CommitId);
+        Assert.NotNull(await analyzer.FindSavedScanWorkspaceAsync(repo, "master", workspace.CommitId, default));
     }
 
     [Fact]
@@ -210,8 +240,10 @@ public class RepositoryAnalyzerSourceTests
         Assert.NotEqual(aWorkspace.WorkingDirectory, bWorkspace.WorkingDirectory);
     }
 
-    [Fact]
-    public async Task PrepareWorkspaceAsync_WhenLibGit2SourceHasOnlyMatchingRemoteRef_UsesTargetBranchHead()
+    [Theory]
+    [InlineData("refs/remotes/feature/docs-refresh")]
+    [InlineData("refs/remotes/origin/feature/docs-refresh")]
+    public async Task PrepareWorkspaceAsync_WhenSourceHasOnlyRemoteRef_UsesTargetBranchHead(string reference)
     {
         var repositoriesRoot = CreateTempDirectory();
         var sourceRoot = CreateTempDirectory();
@@ -222,7 +254,7 @@ public class RepositoryAnalyzerSourceTests
         using (var sourceRepository = new GitRepository(sourceRoot))
         {
             sourceRepository.Refs.Add(
-                "refs/remotes/feature/docs-refresh",
+                reference,
                 bCommit,
                 true);
             GitCommands.Checkout(sourceRepository, (LibGit2Sharp.Commit)sourceRepository.Lookup(aCommit));
@@ -428,117 +460,38 @@ public class RepositoryAnalyzerSourceTests
         Assert.Equal("B branch", File.ReadAllText(Path.Combine(workspace.WorkingDirectory, "branch.txt")));
     }
 
-    [Fact]
-    public void BuildGitCliSafeDirectories_WhenSourceIsGitWorktree_IncludesWorktreeGitFileAndCommonGitDir()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingWorktreeMetadataOrEmptyRepositoryUsesLocalFiles(bool emptyRepository)
     {
-        var sourceRoot = CreateTempDirectory();
-        var worktreeRoot = CreateTempDirectory();
-        Directory.Delete(worktreeRoot);
-        CreateGitRepositoryWithBranches(
-            sourceRoot,
-            "release/stable",
-            "feature/docs-refresh");
-        using (var sourceRepository = new GitRepository(sourceRoot))
-        {
-            sourceRepository.Worktrees.Add(
-                "release/stable",
-                "source-worktree",
-                worktreeRoot,
-                isLocked: false);
-        }
+        var source = CreateTempDirectory();
+        if (emptyRepository) GitRepository.Init(source);
+        else File.WriteAllText(Path.Combine(source, ".git"), "gitdir: unavailable-worktree");
+        File.WriteAllText(Path.Combine(source, "draft.txt"), "draft");
+        var analyzer = CreateAnalyzer(CreateTempDirectory());
+        var repo = CreateLocalSourceRepository(source);
 
-        var gitFile = Path.Combine(worktreeRoot, ".git");
-        var gitDir = ResolveGitDirPointerForTest(gitFile, worktreeRoot);
-        var commonGitDir = ResolveCommonGitDirForTest(gitDir);
-        var safeDirectories = InvokeBuildGitCliSafeDirectories(worktreeRoot)
-            .Select(NormalizePath)
-            .ToArray();
-
-        Assert.Contains(NormalizePath(worktreeRoot), safeDirectories);
-        Assert.Contains(NormalizePath(gitFile), safeDirectories);
-        Assert.Contains(NormalizePath(gitDir), safeDirectories);
-        Assert.Contains(NormalizePath(commonGitDir), safeDirectories);
+        Assert.Null(await analyzer.GetRemoteBranchHeadCommitAsync(repo, "main"));
+        var plan = await analyzer.PreparePlanningWorkspaceAsync(repo, "main", default);
+        var work = await analyzer.PrepareWorkspaceAsync(repo, "main");
+        Assert.Equal(plan.CommitId, work.CommitId);
+        Assert.Equal(64, work.CommitId.Length);
+        Assert.False(work.SupportsIncrementalUpdates);
+        Assert.Equal("draft", File.ReadAllText(Path.Combine(work.WorkingDirectory, "draft.txt")));
+        Assert.False(Path.Exists(Path.Combine(work.WorkingDirectory, ".git")));
     }
 
     [Fact]
-    public void BuildGitCliUploadPackArgument_IncludesSafeDirectoriesBeforeUploadPack()
+    public async Task ARealRepositoryNeverSubstitutesTheWorkingTreeForAMissingBranch()
     {
-        var sourceRoot = NormalizePath(Path.Combine(CreateTempDirectory(), "source with space"));
-        var gitDir = NormalizePath(Path.Combine(sourceRoot, ".git"));
-        var argument = InvokeBuildGitCliUploadPackArgument([sourceRoot, gitDir]);
-        var processArguments = InvokeBuildGitCliProcessArguments(
-            ["clone", "--no-local", argument, "--no-checkout", sourceRoot, "/tmp/target"],
-            [sourceRoot, gitDir]);
-
-        var quote = OperatingSystem.IsWindows() ? '"' : '\'';
-        Assert.Contains($"-c {quote}safe.directory={sourceRoot}{quote}", argument);
-        Assert.Contains($"-c {quote}safe.directory={gitDir}{quote}", argument);
-        Assert.EndsWith(" upload-pack", argument);
-        Assert.Equal("-c", processArguments[0]);
-        Assert.Equal($"safe.directory={sourceRoot}", processArguments[1]);
-        Assert.Equal("-c", processArguments[2]);
-        Assert.Equal($"safe.directory={gitDir}", processArguments[3]);
-        Assert.Equal("clone", processArguments[4]);
-        Assert.Equal("--no-local", processArguments[5]);
-        Assert.Equal(argument, processArguments[6]);
-    }
-
-    [Fact]
-    public async Task GetGitCliBranchHeadCommitAsync_WhenLocalBranchExists_ReturnsExplicitFetchRefSpec()
-    {
-        var repositoriesRoot = CreateTempDirectory();
-        var sourceRoot = CreateTempDirectory();
-        var (_, bCommit) = CreateGitRepositoryWithBranches(
-            sourceRoot,
-            "release/stable",
-            "feature/docs-refresh");
-        var analyzer = CreateAnalyzer(repositoriesRoot);
-
-        var result = await InvokeGetGitCliBranchHeadCommitAsync(
-            analyzer,
-            sourceRoot,
-            "feature/docs-refresh");
-
-        Assert.NotNull(result);
-        Assert.Equal(bCommit, GetReflectedStringProperty(result, "CommitId"));
-        Assert.Equal("refs/heads/feature/docs-refresh", GetReflectedStringProperty(result, "SourceRef"));
-        Assert.Equal(
-            "+refs/heads/feature/docs-refresh:refs/remotes/origin/feature/docs-refresh",
-            GetReflectedStringProperty(result, "FetchRefSpec"));
-    }
-
-    [Fact]
-    public async Task GetGitCliBranchHeadCommitAsync_WhenMatchingRemoteRefExists_ReturnsRemoteFetchRefSpec()
-    {
-        var repositoriesRoot = CreateTempDirectory();
-        var sourceRoot = CreateTempDirectory();
-        var (aCommit, bCommit) = CreateGitRepositoryWithBranches(
-            sourceRoot,
-            "release/stable",
-            "feature/docs-refresh");
-        using (var sourceRepository = new GitRepository(sourceRoot))
-        {
-            sourceRepository.Refs.Add(
-                "refs/remotes/feature/docs-refresh",
-                bCommit,
-                true);
-            GitCommands.Checkout(sourceRepository, (LibGit2Sharp.Commit)sourceRepository.Lookup(aCommit));
-            sourceRepository.Branches.Remove("feature/docs-refresh");
-        }
-
-        var analyzer = CreateAnalyzer(repositoriesRoot);
-
-        var result = await InvokeGetGitCliBranchHeadCommitAsync(
-            analyzer,
-            sourceRoot,
-            "feature/docs-refresh");
-
-        Assert.NotNull(result);
-        Assert.Equal(bCommit, GetReflectedStringProperty(result, "CommitId"));
-        Assert.Equal("refs/remotes/feature/docs-refresh", GetReflectedStringProperty(result, "SourceRef"));
-        Assert.Equal(
-            "+refs/remotes/feature/docs-refresh:refs/remotes/origin/feature/docs-refresh",
-            GetReflectedStringProperty(result, "FetchRefSpec"));
+        var source = CreateTempDirectory();
+        CreateGitRepositoryWithBranches(source, "stable", "feature/docs");
+        var analyzer = CreateAnalyzer(CreateTempDirectory());
+        var repo = CreateLocalSourceRepository(source);
+        Assert.Null(await analyzer.GetRemoteBranchHeadCommitAsync(repo, "missing"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            analyzer.PrepareWorkspaceAsync(repo, "missing"));
     }
 
     private static RepositoryAnalyzer CreateAnalyzer(string repositoriesRoot, RepositoryAnalyzerOptions? options = null)
@@ -550,76 +503,6 @@ public class RepositoryAnalyzerSourceTests
                 AllowedLocalPathRoots = []
             }),
             NullLogger<RepositoryAnalyzer>.Instance);
-    }
-
-    private static IReadOnlyList<string> InvokeBuildGitCliSafeDirectories(params string[] paths)
-    {
-        var method = typeof(RepositoryAnalyzer).GetMethod(
-            "BuildGitCliSafeDirectories",
-            BindingFlags.NonPublic | BindingFlags.Static);
-        Assert.NotNull(method);
-        return Assert.IsAssignableFrom<IReadOnlyList<string>>(method.Invoke(null, [paths]));
-    }
-
-    private static string InvokeBuildGitCliUploadPackArgument(IReadOnlyList<string> safeDirectories)
-    {
-        var method = typeof(RepositoryAnalyzer).GetMethod(
-            "BuildGitCliUploadPackArgument",
-            BindingFlags.NonPublic | BindingFlags.Static);
-        Assert.NotNull(method);
-        return Assert.IsType<string>(method.Invoke(null, [safeDirectories]));
-    }
-
-    private static string[] InvokeBuildGitCliProcessArguments(
-        IReadOnlyList<string> arguments,
-        IReadOnlyList<string> safeDirectories)
-    {
-        var method = typeof(RepositoryAnalyzer).GetMethod(
-            "BuildGitCliProcessArguments",
-            BindingFlags.NonPublic | BindingFlags.Static);
-        Assert.NotNull(method);
-        var result = Assert.IsAssignableFrom<IEnumerable<string>>(
-            method.Invoke(null, [arguments, safeDirectories]));
-        return result.ToArray();
-    }
-
-    private static async Task<object?> InvokeGetGitCliBranchHeadCommitAsync(
-        RepositoryAnalyzer analyzer,
-        string sourcePath,
-        string branchName)
-    {
-        var method = typeof(RepositoryAnalyzer).GetMethod(
-            "GetGitCliBranchHeadCommitAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance);
-        Assert.NotNull(method);
-        var task = Assert.IsAssignableFrom<Task>(method.Invoke(
-            analyzer,
-            [sourcePath, branchName, CancellationToken.None, null]));
-        await task;
-        return task.GetType().GetProperty("Result")?.GetValue(task);
-    }
-
-    private static string GetReflectedStringProperty(object value, string propertyName)
-    {
-        return Assert.IsType<string>(value.GetType().GetProperty(propertyName)?.GetValue(value));
-    }
-
-    private static string ResolveGitDirPointerForTest(string gitFile, string worktreePath)
-    {
-        var firstLine = File.ReadLines(gitFile).First();
-        Assert.StartsWith("gitdir:", firstLine, StringComparison.OrdinalIgnoreCase);
-        var gitDir = firstLine["gitdir:".Length..].Trim();
-        return Path.IsPathRooted(gitDir)
-            ? NormalizePath(gitDir)
-            : NormalizePath(Path.Combine(worktreePath, gitDir));
-    }
-
-    private static string ResolveCommonGitDirForTest(string gitDir)
-    {
-        var commonDir = File.ReadLines(Path.Combine(gitDir, "commondir")).First().Trim();
-        return Path.IsPathRooted(commonDir)
-            ? NormalizePath(commonDir)
-            : NormalizePath(Path.Combine(gitDir, commonDir));
     }
 
     private static string CreateTempDirectory()
